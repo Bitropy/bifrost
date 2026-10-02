@@ -673,9 +673,33 @@ func signAWSRequestWithDefaults(
 		}
 	}
 
-	bodyHash, err := awsauth.HashBody(req)
-	if err != nil {
-		return providerUtils.NewBifrostOperationError("error reading request body", err)
+	// Without a providerUtils.RequestBodyRewriter on ctx the body on the wire is req's own, so
+	// awsauth.HashBody hashes it (as a stream, rewinding it). With one, the body is the small
+	// pre-rewrite one and the signature must cover the rewritten bytes and their length (BIT-2286).
+	var bodyHash string
+	if providerUtils.RequestBodyRewriterFromContext(ctx) == nil || req.Body == nil || req.Body == http.NoBody {
+		hash, err := awsauth.HashBody(req)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error reading request body", err)
+		}
+		bodyHash = hash
+	} else {
+		bodyBytes, err := io.ReadAll(req.Body)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error reading request body", err)
+		}
+		// Restore the body for subsequent reads
+		req.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+
+		// Hash and sign the length of what will actually be sent: the rewritten body. The SDK
+		// signs content-length whenever ContentLength > 0, and DoHTTPRequest sends the rewritten
+		// size, so ContentLength is set to it here.
+		hash, size, err := providerUtils.RewrittenBodyDigest(ctx, bodyBytes)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error rewriting request body for signing", err)
+		}
+		bodyHash = hash
+		req.ContentLength = size
 	}
 
 	// Set x-amz-content-sha256 header (required for S3, harmless for other AWS services)
