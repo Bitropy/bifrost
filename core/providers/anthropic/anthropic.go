@@ -1256,7 +1256,9 @@ func HandleAnthropicChatCompletionStreaming(
 					normalizeUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading %s stream: %v", providerName, readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					// Bill what the stream consumed before the read failed (folded above):
+					// the error carries a snapshot of the handle.
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					return
 				}
 				break
@@ -1327,13 +1329,13 @@ func HandleAnthropicChatCompletionStreaming(
 					}
 				}
 				// Capture served tier + fast mode + inference geography (top-level response
-				// fields). Speed and InferenceGeo are mirrored onto the billing usage handle
-				// so a mid-stream cancel/timeout can still apply the served-tier multiplier
-				// (billed usage is otherwise bare); BifrostLLMUsage has no service_tier field,
-				// so that one can only ride the final chunk's response envelope.
+				// fields). All three are mirrored onto the billing usage handle so a failed
+				// stream (cancel, timeout, truncation, error event, read error) can still
+				// apply the served-tier multiplier (billed usage is otherwise bare).
 				if usageToProcess.ServiceTier != nil {
 					mapped := MapAnthropicServiceTierToBifrost(*usageToProcess.ServiceTier)
 					servedServiceTier = &mapped
+					usage.ServiceTier = &mapped
 				}
 				if usageToProcess.Speed != nil {
 					servedSpeed = usageToProcess.Speed
@@ -1440,6 +1442,11 @@ func HandleAnthropicChatCompletionStreaming(
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
+				// An Anthropic error event: bill what the stream consumed before it,
+				// like the cancel/timeout/truncation exits. Fold first: the attach
+				// snapshots the handle.
+				normalizeUsage()
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -1938,7 +1945,9 @@ func HandleAnthropicResponsesStream(
 					normalizeBilledUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading %s stream: %v", providerName, readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					// Bill what the stream consumed before the read failed (folded above):
+					// the error carries a snapshot of the handle.
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					// Already reported; returning (rather than breaking) keeps the
 					// post-loop truncation check from reporting the same stream twice.
 					return
@@ -2001,13 +2010,13 @@ func HandleAnthropicResponsesStream(
 				// charge for provider-reported usage before the final chunk arrives.
 				prompt := promptUsage.observe(event.Usage != nil, usageToProcess, eventDataBytes)
 				accumulateAnthropicResponsesUsage(usage, billedUsage, usageToProcess, prompt)
-				// Mirror served tier onto billedUsage so a mid-stream cancel/timeout can
-				// still apply the served-tier multiplier (billed usage is otherwise bare).
-				// service_tier has no home on BifrostLLMUsage, so it is latched for the
-				// final chunk's response envelope only.
+				// Mirror served tier onto billedUsage so a failed stream (cancel, timeout,
+				// truncation, error event, read error) can still apply the served-tier
+				// multiplier (billed usage is otherwise bare).
 				if usageToProcess.ServiceTier != nil {
 					mapped := MapAnthropicServiceTierToBifrost(*usageToProcess.ServiceTier)
 					servedServiceTier = &mapped
+					billedUsage.ServiceTier = &mapped
 				}
 				if usageToProcess.Speed != nil {
 					servedSpeed = usageToProcess.Speed
@@ -2044,6 +2053,11 @@ func HandleAnthropicResponsesStream(
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
+				// An Anthropic error event: bill what the stream consumed before it,
+				// like the cancel/timeout/truncation exits. Fold first: the attach
+				// snapshots the handle.
+				normalizeBilledUsage()
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
