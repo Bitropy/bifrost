@@ -4176,7 +4176,7 @@ func RecoverStreamPanic(
 			Type:    schemas.Ptr("server_error"),
 		},
 	}
-	attachBilledUsageFromContext(ctx, panicErr)
+	AttachBilledUsageFromContext(ctx, panicErr)
 	ProcessAndSendBifrostError(ctx, postHookRunner, panicErr, responseChan, logger, postHookSpanFinalizer)
 }
 
@@ -4530,23 +4530,21 @@ func HandleStreamCancellation(
 
 	// Bill for tokens the provider already processed before the client
 	// disconnected.
-	attachBilledUsageFromContext(ctx, cancelErr)
+	AttachBilledUsageFromContext(ctx, cancelErr)
 
 	// Send through PostHook chain - this updates the log to "error" status
 	ProcessAndSendBifrostError(ctx, postHookRunner, cancelErr, responseChan, logger, postHookSpanFinalizer)
 }
 
-// attachBilledUsageFromContext copies a streaming provider's in-place
+// AttachBilledUsageFromContext copies a streaming provider's in-place
 // accumulated usage handle (BifrostContextKeyStreamAccumulatedUsage), if any,
 // onto the error's BilledUsage so downstream post-hooks (governance billing,
-// logging cost) can charge for tokens the provider already processed. It is
-// called only where Bifrost ended the stream (a client cancellation, the request
-// deadline, an idle timeout, a panic in the stream goroutine): the provider bills
-// a turn its caller walked away from. A turn the provider failed itself (a 5xx,
-// an exception frame, a truncated or dropped stream) is not billed by it, so
-// those paths call attachStoredRunFromContext instead. No-op when nothing
-// measurable was accumulated, so failures that consumed no tokens bill nothing.
-func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
+// logging cost) can charge for tokens the provider already processed before the
+// stream failed (cancel, timeout, truncation, or a provider stream loop's own
+// error exits). No-op when nothing measurable was accumulated, so failures that
+// consumed no tokens bill nothing. An exit that hands over a stored run
+// (attachStoredRunFromContext) does not call it: the run is billed at settlement.
+func AttachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	if ctx == nil || bifrostErr == nil {
 		return
 	}
@@ -4651,7 +4649,7 @@ func HandleStreamTimeout(
 	}
 
 	// Bill for tokens the provider already processed before the deadline.
-	attachBilledUsageFromContext(ctx, timeoutErr)
+	AttachBilledUsageFromContext(ctx, timeoutErr)
 
 	// Send through PostHook chain - this updates the log to "error" status
 	ProcessAndSendBifrostError(ctx, postHookRunner, timeoutErr, responseChan, logger, postHookSpanFinalizer)
@@ -4686,12 +4684,10 @@ func ProcessAndSendNonSSEStreamError(
 	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
-	// A body that never became SSE is the provider failing the turn and bills
-	// nothing; a stream that stayed silent was ended by Bifrost and bills what was reported.
-	if bifrostStoppedReading(err) {
-		attachBilledUsageFromContext(ctx, bifrostError)
-	} else {
-		attachStoredRunFromContext(ctx, bifrostError)
+	// A stream Bifrost stopped reading bills what was reported; any other failure
+	// hands over a stored run if there is one, and otherwise bills what was reported.
+	if bifrostStoppedReading(err) || !attachStoredRunFromContext(ctx, bifrostError) {
+		AttachBilledUsageFromContext(ctx, bifrostError)
 	}
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
@@ -4723,11 +4719,11 @@ func ProcessAndSendError(
 	var carrier BifrostErrorCarrier
 	if errors.As(err, &carrier) {
 		if typed := carrier.BifrostError(); typed != nil {
-			// A classified reader error (a Bedrock InvokeModel exception frame) is the
-			// provider failing the turn, so the reported usage is not billed; usage
-			// the error already carries is kept, and a stored run is handed over.
-			if typed.ExtraFields.ProviderJob == nil {
-				attachStoredRunFromContext(ctx, typed)
+			// A classified reader error (a Bedrock InvokeModel exception frame) bills
+			// the reported usage too, unless it carries or is handed a stored run;
+			// usage it already carries is kept.
+			if typed.ExtraFields.ProviderJob == nil && !attachStoredRunFromContext(ctx, typed) && typed.ExtraFields.BilledUsage == nil {
+				AttachBilledUsageFromContext(ctx, typed)
 			}
 			ProcessAndSendBifrostError(ctx, postHookRunner, typed, responseChan, logger, postHookSpanFinalizer)
 			return
@@ -4741,16 +4737,33 @@ func ProcessAndSendError(
 			Error:   err,
 		},
 	}
-	// An idle timeout or a line over the reader's limit ends the stream like a cancel
-	// does, so it bills the usage the provider already reported. Any other read error
-	// (a dropped connection) is the provider failing the turn and bills nothing.
-	if bifrostStoppedReading(err) {
-		attachBilledUsageFromContext(ctx, bifrostError)
-	} else {
-		attachStoredRunFromContext(ctx, bifrostError)
+	// A read error (an idle timeout, a dropped connection) ends the stream like a
+	// cancel does, so it bills the usage the provider already reported, unless a
+	// stored run is handed over instead.
+	if bifrostStoppedReading(err) || !attachStoredRunFromContext(ctx, bifrostError) {
+		AttachBilledUsageFromContext(ctx, bifrostError)
 	}
 	// Completes the span as failed before CloseStream, whose safety net would end it OK.
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
+}
+
+// ProcessAndSendErrorWithBilledUsage is ProcessAndSendError for a stream loop
+// that registered an accumulated usage handle
+// (BifrostContextKeyStreamAccumulatedUsage): the reported error also carries,
+// as BilledUsage, the usage the provider consumed before the read failed, as
+// the cancel, timeout and truncation exits do. The caller finalizes the handle
+// (e.g. folds cached tokens) first: the error carries a snapshot of it.
+// ProcessAndSendError attaches the usage too; this name keeps the billing
+// intent explicit at the fork's call sites.
+func ProcessAndSendErrorWithBilledUsage(
+	ctx *schemas.BifrostContext,
+	postHookRunner schemas.PostHookRunner,
+	err error,
+	responseChan chan *schemas.BifrostStreamChunk,
+	logger schemas.Logger,
+	postHookSpanFinalizer func(context.Context),
+) {
+	ProcessAndSendError(ctx, postHookRunner, err, responseChan, logger, postHookSpanFinalizer)
 }
 
 // SendStreamTruncatedError surfaces an upstream stream that ended without a
@@ -4784,8 +4797,12 @@ func SendStreamTruncatedError(
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
-	// The provider ended the turn early, so the usage it reported is not billed.
-	attachStoredRunFromContext(ctx, truncatedErr)
+	// Bill for tokens the provider already produced before the stream died, unless
+	// a stored run is handed over instead.
+	if !attachStoredRunFromContext(ctx, truncatedErr) {
+		AttachBilledUsageFromContext(ctx, truncatedErr)
+	}
+
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	ProcessAndSendBifrostError(ctx, postHookRunner, truncatedErr, responseChan, logger, postHookSpanFinalizer)
 }
