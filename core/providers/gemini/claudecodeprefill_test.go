@@ -459,7 +459,7 @@ func TestVertexResponses_OrphanedReasoningRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var messages []schemas.ResponsesMessage
 			require.NoError(t, schemas.Unmarshal([]byte("["+tc.input+"]"), &messages))
-			out, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex)
+			out, _, err := convertResponsesMessagesToGeminiContents(nil, messages, "gemini-4-carbon", schemas.Vertex)
 			require.NoError(t, err)
 			require.NotEmpty(t, out)
 			assert.Equal(t, tc.role, out[len(out)-1].Role)
@@ -568,7 +568,7 @@ func BenchmarkVertexResponsesOrphanedReasoningRetry(b *testing.B) {
 	require.NoError(b, schemas.Unmarshal([]byte(`[{"role":"user","content":"Continue."},{"type":"reasoning","summary":[{"type":"summary_text","text":"Interrupted thought"}]}]`), &messages))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex); err != nil {
+		if _, _, err := convertResponsesMessagesToGeminiContents(nil, messages, "gemini-4-carbon", schemas.Vertex); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -870,7 +870,7 @@ func BenchmarkConvertResponsesMessagesToGeminiContents_TrailingReasoningAndFunct
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				contents, _, err := convertResponsesMessagesToGeminiContents(tc.input, "gemini-3.7-flash", schemas.Vertex)
+				contents, _, err := convertResponsesMessagesToGeminiContents(nil, tc.input, "gemini-3.7-flash", schemas.Vertex)
 				if err != nil || len(contents) == 0 {
 					b.Fatalf("unexpected result: len=%d err=%v", len(contents), err)
 				}

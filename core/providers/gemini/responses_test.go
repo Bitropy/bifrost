@@ -16,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/internal/memtest"
+	"github.com/maximhq/bifrost/core/internal/wirecapture"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -649,7 +650,7 @@ func TestConvertResponsesMessagesToGeminiContents_FunctionOutputRefKeyStaysOpaqu
 
 	functionResponse := func(t *testing.T, msgs []schemas.ResponsesMessage) []byte {
 		t.Helper()
-		contents, _, err := convertResponsesMessagesToGeminiContents(msgs, "gemini-flash-latest", schemas.Gemini)
+		contents, _, err := convertResponsesMessagesToGeminiContents(nil, msgs, "gemini-flash-latest", schemas.Gemini)
 		if err != nil {
 			t.Fatalf("convert: %v", err)
 		}
@@ -847,7 +848,7 @@ func TestConvertResponsesMessagesToGeminiContents_FunctionResponsesFollowCallOrd
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			contents, _, err := convertResponsesMessagesToGeminiContents(tt.messages, "gemini-2.5-pro", schemas.Vertex)
+			contents, _, err := convertResponsesMessagesToGeminiContents(nil, tt.messages, "gemini-2.5-pro", schemas.Vertex)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1305,7 +1306,7 @@ func TestGeminiCodeInterpreterCallReplaysAsCodeParts(t *testing.T) {
 			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(text)}}
 	}
 	replay := func(t *testing.T, call schemas.ResponsesMessage) []*Part {
-		contents, _, err := convertResponsesMessagesToGeminiContents([]schemas.ResponsesMessage{user("run it"), call, user("what did it print?")}, "gemini-2.5-flash", schemas.Gemini)
+		contents, _, err := convertResponsesMessagesToGeminiContents(nil, []schemas.ResponsesMessage{user("run it"), call, user("what did it print?")}, "gemini-2.5-flash", schemas.Gemini)
 		if err != nil {
 			t.Fatalf("convert: %v", err)
 		}
@@ -1433,7 +1434,7 @@ func TestGeminiCodeExecutionThroughIntegrations(t *testing.T) {
 			{Role: "model", Parts: codeParts},
 			{Role: "user", Parts: []*Part{{Text: "what did it print?"}}},
 		}}).ToBifrostResponsesRequest(ctx)
-		contents, _, err := convertResponsesMessagesToGeminiContents(req.Input, "gemini-2.5-flash", schemas.Gemini)
+		contents, _, err := convertResponsesMessagesToGeminiContents(nil, req.Input, "gemini-2.5-flash", schemas.Gemini)
 		if err != nil {
 			t.Fatalf("convert: %v", err)
 		}
@@ -3441,7 +3442,7 @@ func TestGenAIPairerResolvesEveryCallIDShape(t *testing.T) {
 		survives("the neutral request", internalResults)
 
 		// Gemini replay: distinct IDs, results pair by ID, each call keeps its own signature.
-		toGemini, _, err := convertResponsesMessagesToGeminiContents(msgs, "gemini-3-pro-preview", schemas.Gemini)
+		toGemini, _, err := convertResponsesMessagesToGeminiContents(nil, msgs, "gemini-3-pro-preview", schemas.Gemini)
 		require.NoError(t, err, label)
 		var gCalls []*Part
 		gResp := map[int]string{}
@@ -3652,7 +3653,7 @@ func TestGeminiCallIDReviewFindings(t *testing.T) {
 			{Role: "model", Parts: []*Part{call("a"+thoughtSignatureSeparator+"c2ln", "read_file", false)}},
 			{Role: "user", Parts: []*Part{answer("a"+thoughtSignatureSeparator+"c2ln", "read_file", 0)}},
 		})
-		contents, _, err := convertResponsesMessagesToGeminiContents(msgs, "gemini-3-pro-preview", schemas.Gemini)
+		contents, _, err := convertResponsesMessagesToGeminiContents(nil, msgs, "gemini-3-pro-preview", schemas.Gemini)
 		require.NoError(t, err)
 		var got *Part
 		for _, c := range contents {
@@ -3929,7 +3930,7 @@ func TestConvertGeminiContentsToResponsesMessages_MintsUniqueCallIDsWhenMissing(
 			assert.Equal(t, msgs, convertGeminiContentsToResponsesMessages(tt.contents))
 
 			// Round trip to Gemini keeps the declared function name on the response.
-			contents, _, err := convertResponsesMessagesToGeminiContents(msgs, "gemini-2.5-pro", schemas.Gemini)
+			contents, _, err := convertResponsesMessagesToGeminiContents(nil, msgs, "gemini-2.5-pro", schemas.Gemini)
 			require.NoError(t, err)
 			for _, c := range contents {
 				for _, p := range c.Parts {
@@ -4007,7 +4008,7 @@ func TestConvertResponsesMessagesToGeminiContents_RolelessItemsGetRole(t *testin
 		},
 	}
 
-	contents, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-2.5-pro", schemas.Vertex)
+	contents, _, err := convertResponsesMessagesToGeminiContents(nil, messages, "gemini-2.5-pro", schemas.Vertex)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -4082,4 +4083,16 @@ func BenchmarkConvertGeminiContentsToResponsesMessages_SignedFunctionCalls(b *te
 	for b.Loop() {
 		convertGeminiContentsToResponsesMessages(contents)
 	}
+}
+
+// BIT-2906: a function_call_output image on a model without multimodal tool output reaches Gemini as
+// a placeholder: without a size under a request-body rewriter, upstream's sized text without one.
+func TestToGeminiResponsesRequest_ToolResultMediaPlaceholderOmitsSizeUnderRewriter(t *testing.T) {
+	wirecapture.AssertPlaceholderSizeFreeUnderRewriter(t, wirecapture.SizedPNG, wirecapture.SizeFreePNG, func(ctx *schemas.BifrostContext) []byte {
+		req, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Input: wirecapture.ResponsesToolOutputImage(wirecapture.PNGDataURL)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wirecapture.JSON(t, req)
+	})
 }

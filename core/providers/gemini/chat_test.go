@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/internal/wirecapture"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -613,10 +614,10 @@ func TestToGeminiChatCompletionRequest_ToolResultNamesMedia(t *testing.T) {
 				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("plot"), Arguments: `{}`},
 			}}}},
 			{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("c1")}, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
-		{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
-		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
-		{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
-	}}},
+				{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
+				{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
+				{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
+			}}},
 		},
 	})
 	require.NoError(t, err)
@@ -770,4 +771,16 @@ func BenchmarkToBifrostChatCompletionStreamWholeFunctionCall(b *testing.B) {
 			}
 		}
 	}
+}
+
+// BIT-2906: a tool-result image reaches Gemini's functionResponse as a placeholder: without a size
+// under a request-body rewriter, upstream's sized text without one.
+func TestToGeminiChatCompletionRequest_ToolResultMediaPlaceholderOmitsSizeUnderRewriter(t *testing.T) {
+	wirecapture.AssertPlaceholderSizeFreeUnderRewriter(t, wirecapture.SizedPNG, wirecapture.SizeFreePNG, func(ctx *schemas.BifrostContext) []byte {
+		req, err := gemini.ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Input: wirecapture.ChatToolResultImage(wirecapture.PNGDataURL)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wirecapture.JSON(t, req)
+	})
 }
