@@ -281,7 +281,7 @@ func (provider *VertexProvider) interactionsTarget(ctx *schemas.BifrostContext, 
 		return nil, providerUtils.NewConfigurationError("project ID is not set")
 	}
 	target := &gemini.GeminiInteractionsTarget{
-		CollectionURL:              vertexInteractionsCollectionURL(resolveVertexRegion(ctx, key), projectID),
+		CollectionURL:              vertexInteractionsCollectionURL(provider.networkConfig.BaseURL, resolveVertexRegion(ctx, key), projectID),
 		Headers:                    map[string]string{},
 		ExtraHeaders:               provider.networkConfig.ExtraHeaders,
 		Client:                     provider.client,
@@ -323,11 +323,11 @@ func (provider *VertexProvider) evictOnInteractionsAuthError(key schemas.Key, bi
 
 // vertexInteractionsCollectionURL is the Interactions collection for a project and region (global
 // when the key names none).
-func vertexInteractionsCollectionURL(region, projectID string) string {
+func vertexInteractionsCollectionURL(base, region, projectID string) string {
 	if region == "" {
 		region = "global"
 	}
-	return fmt.Sprintf("%s/interactions", getVertexProjectLocationURL(region, vertexInteractionsAPIVersion, projectID))
+	return fmt.Sprintf("%s/interactions", getVertexProjectLocationURL(base, region, vertexInteractionsAPIVersion, projectID))
 }
 
 // setInteractionsServiceTier sends the service-tier header on an Interactions create under the same

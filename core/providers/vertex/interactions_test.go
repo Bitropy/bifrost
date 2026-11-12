@@ -34,7 +34,7 @@ func TestVertexInteractionsTarget(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.wantURL, vertexInteractionsCollectionURL(tc.region, "proj-1"))
+			assert.Equal(t, tc.wantURL, vertexInteractionsCollectionURL("", tc.region, "proj-1"))
 		})
 	}
 
