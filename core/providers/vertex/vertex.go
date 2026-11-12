@@ -5019,10 +5019,6 @@ func (provider *VertexProvider) Passthrough(
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
-	// rewritePassthroughBody needs the whole JSON body; Vertex batch is BIT-2941.
-	if err := providerUtils.RejectStreamedPassthrough(req, provider.GetProviderKey()); err != nil {
-		return nil, err
-	}
 	// A stored run created through an alias lives where the alias sent it, which a read of it does not name.
 	if resp, bifrostErr, ok := provider.pollInteraction(ctx, key, req); ok {
 		return resp, bifrostErr
