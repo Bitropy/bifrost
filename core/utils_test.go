@@ -961,6 +961,9 @@ func TestClearContextForInternalRequestShedsEveryKeyOnFreshChild(t *testing.T) {
 		schemas.BifrostContextKeyURLPath:               "/v1/caller/path",
 		schemas.BifrostContextKeyJobAccounting:         true,
 		schemas.BifrostContextKeyStreamProviderJob:     &schemas.BifrostPassthroughJob{ID: "v1_x"},
+		schemas.BifrostContextKeyClientAnthropicBeta:   []string{"caller-beta"},
+		schemas.BifrostContextKeyRemovedFeatures:       uint32(1),
+		schemas.BifrostContextKeyAdaptations:           schemas.AdaptationSampling,
 	}
 
 	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
