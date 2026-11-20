@@ -387,9 +387,10 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		messages = messages[:trimmed]
 	}
 
+	familyProvider := schemas.ResolveVertexFamily(ctx, bifrostReq.Provider)
 	anthropicReq := &AnthropicMessageRequest{
 		Model:     bifrostReq.Model,
-		MaxTokens: providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, AnthropicDefaultMaxTokens),
+		MaxTokens: providerUtils.GetMaxOutputTokensOrDefault(familyProvider, bifrostReq.Model, AnthropicDefaultMaxTokens),
 	}
 
 	// capModel is the canonical model string used only for capability/version
@@ -687,7 +688,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
 			// (output_config.format) unless the key opts in, so convert to a tool instead.
 			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) && !native {
+			if ProviderRequiresSyntheticStructuredOutput(familyProvider) && !native {
 				responseFormatTool := convertChatResponseFormatToTool(ctx, bifrostReq.Params)
 				if responseFormatTool != nil {
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
@@ -762,7 +763,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					continue
 				}
 				// Non-function tool: attempt server-tool reconstruction.
-				if converted, ok := convertServerToolToAnthropic(tool, caps, bifrostReq.Provider); ok {
+				if converted, ok := convertServerToolToAnthropic(tool, caps, familyProvider); ok {
 					converted.AllowedCallers = anthropicAllowedCallers(converted.AllowedCallers, programmaticCaller)
 					tools = append(tools, converted)
 				}
@@ -1318,7 +1319,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// Strip request- and tool-level fields the target Anthropic-family
 	// provider does not support. Fail-closed tool validation stays in
 	// ValidateToolsForProvider; this is strip-silently for additive fields.
-	stripUnsupportedAnthropicFields(ctx, anthropicReq, bifrostReq.Provider, capModel)
+	stripUnsupportedAnthropicFields(ctx, anthropicReq, familyProvider, capModel)
 
 	// An opted-in request whose messages Claude rejects beside output_config.format is built
 	// again with the synthetic tool.
