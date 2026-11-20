@@ -156,7 +156,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 
 	// Canonical model for capability gating only; wire model is untouched.
 	capModel := NormalizeModelName(schemas.ResolveCanonicalModel(ctx, bifrostReq.Model))
-	familyProvider := schemas.ResolveVertexFamily(ctx, bifrostReq.Provider)
+	familyProvider := schemas.ResolveFamilyProvider(ctx, bifrostReq.Provider)
 
 	// A client tool_search goes upstream as a function; see lowerGeminiClientToolSearch.
 	var requestTools []schemas.ResponsesTool
