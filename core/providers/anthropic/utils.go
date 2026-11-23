@@ -3205,18 +3205,16 @@ func hasProgrammaticCaller(callers []string) bool {
 	return false
 }
 
-// StripEmptyThinkingBlocks removes unsigned thinking content blocks, which
-// Anthropic would reject. An empty signature means the block came from a
-// non-Anthropic upstream (OpenAI never emits signatures; Anthropic always does),
-// so it is unsafe to replay to Anthropic. keepUnsigned keeps unsigned blocks that
-// carry thinking text, for upstreams that never sign their own thinking (vLLM,
-// SGLang); unsigned blocks with empty thinking are always stripped.
+// StripEmptyThinkingBlocks removes thinking content blocks that Anthropic would
+// reject or that carry nothing: those whose "thinking" member is missing or not a
+// string, and unsigned ones that are empty. An unsigned block came from a
+// non-Anthropic upstream (Anthropic always signs), so one with text is removed too
+// unless keepUnsigned is set, for upstreams that never sign their own thinking
+// (vLLM, SGLang).
 //
-// Signed blocks are kept even with empty thinking: thinking.display "omitted"
-// (the default on Opus 4.7+ and Claude 5.x) returns "thinking": "" with the
-// reasoning only in the signature, and Anthropic expects those blocks replayed
-// unchanged. The "thinking" field must be a JSON string. Missing fields (such
-// as with a Gemini thought signature) and non-string values are stripped.
+// A signed block is never removed, even with "thinking":"". Under omitted display
+// the signature holds the reasoning, encrypted, and Anthropic checks a turn's
+// consecutive thinking blocks together, so dropping some of them is a 400.
 //
 // The predicate must stay scoped to "thinking" blocks: "redacted_thinking"
 // blocks carry only an encrypted "data" payload (no thinking or signature
@@ -3248,13 +3246,9 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 		stripped := false
 		kept := make([]gjson.Result, 0, len(blocks))
 		for _, block := range blocks {
-			if block.Get("type").String() == "thinking" {
-				thinking := block.Get("thinking")
-				if thinking.Type != gjson.String ||
-					(block.Get("signature").String() == "" && (thinking.Str == "" || !keepUnsigned)) {
-					stripped = true
-					continue
-				}
+			if strippedThinkingBlock(block, keepUnsigned) {
+				stripped = true
+				continue
 			}
 			kept = append(kept, block)
 		}
@@ -3294,6 +3288,20 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 		return nil, fmt.Errorf("failed to strip empty thinking blocks: %w", err)
 	}
 	return jsonBody, nil
+}
+
+func strippedThinkingBlock(block gjson.Result, keepUnsigned bool) bool {
+	if block.Get("type").String() != "thinking" {
+		return false
+	}
+	thinking := block.Get("thinking")
+	if thinking.Type != gjson.String {
+		return true
+	}
+	if sig := block.Get("signature"); sig.Type == gjson.String && sig.Str != "" {
+		return false
+	}
+	return thinking.Str == "" || !keepUnsigned
 }
 
 // rawJSONArray concatenates the raw JSON of each result into a single array, without
