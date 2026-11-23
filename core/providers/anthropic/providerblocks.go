@@ -295,10 +295,10 @@ func anthropicReasoningBlock(detail schemas.ChatReasoningDetails) AnthropicConte
 		return AnthropicContentBlock{Type: AnthropicContentBlockTypeRedactedThinking, Data: detail.Data}
 	}
 	thinking := detail.Text
-	// Omitted thinking streams as a signature delta with no text; send it back as Anthropic emitted it.
-	if thinking == nil && detail.Type == schemas.BifrostReasoningDetailsTypeText &&
-		detail.Signature != nil && *detail.Signature != "" {
-		thinking = new("")
+	// Only Anthropic-shaped text details: a Gemini thought signature (encrypted, no
+	// data) must stay text-nil so the strip removes it; a foreign signature is a 400.
+	if detail.Type == schemas.BifrostReasoningDetailsTypeText {
+		thinking = replayedThinkingText(detail.Text, detail.Signature)
 	}
 	return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Signature: detail.Signature, Thinking: thinking}
 }
@@ -540,3 +540,18 @@ func jsonEachElem(b []byte, start, end int, fn func(s, e int)) {
 func isJSONObjectAt(b []byte, s, e int) bool {
 	return s >= 0 && e > s && b[s] == '{'
 }
+
+// replayedThinkingText is the thinking text a replayed block is sent with. A signed
+// block without text is Anthropic's omitted display, which the client's stream
+// accumulation leaves without a text member; it is sent as "" so the strip keeps
+// it and its encrypted reasoning reaches the model.
+func replayedThinkingText(text, signature *string) *string {
+	if text == nil && signature != nil && *signature != "" {
+		return &emptyThinkingText
+	}
+	return text
+}
+
+// emptyThinkingText is shared so the omitted-display replay allocates nothing; the
+// block is marshalled, never written through.
+var emptyThinkingText = ""
