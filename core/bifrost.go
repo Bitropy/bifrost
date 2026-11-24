@@ -7721,6 +7721,9 @@ func executeRequestWithRetries[T any](
 			break
 		}
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
+		// An attempt that fails before registering its own usage handle must not bill the
+		// previous attempt's: that attempt's error already carries its own snapshot.
+		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, nil)
 
 		// Reset the trail on the first attempt so a reused caller context
 		// doesn't carry over records from a previous request.
