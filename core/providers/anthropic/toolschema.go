@@ -12,6 +12,14 @@ import (
 // composition inside properties but rejects oneOf, anyOf, and allOf directly
 // on a custom tool's input_schema. The caller-owned request is not mutated.
 func NormalizeAnthropicToolInputSchema(input *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if input != nil && len(input.OneOf) == 0 && len(input.AnyOf) == 0 && len(input.AllOf) == 0 &&
+		(input.OneOf != nil || input.AnyOf != nil || input.AllOf != nil) {
+		// A client-sent empty root combinator is rejected at the root like
+		// any other, and adds no branch: drop it as the rewrite would.
+		out := new(*input)
+		out.OneOf, out.AnyOf, out.AllOf = nil, nil, nil
+		return out, nil
+	}
 	normalized, err := schemas.FlattenRootComposition(input)
 	if errors.Is(err, schemas.ErrToolSchemaTooComplex) {
 		return nil, providerUtils.InvalidRequestErrorf("anthropic %s", err.Error())

@@ -1288,7 +1288,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.AdditionalProperties = &copyAdditionalProps
 	}
 	if original.Enum != nil {
-		copyParams.Enum = append([]string(nil), original.Enum...)
+		copyParams.Enum = slices.Clone(original.Enum)
 	}
 	if original.Defs != nil {
 		copyParams.Defs = deepCopyOrderedMap(original.Defs)
