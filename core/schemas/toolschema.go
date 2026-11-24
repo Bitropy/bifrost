@@ -430,6 +430,9 @@ func intersectCompositionBranchRequired(branches []compositionBranch) []string {
 		}
 		common = filtered
 	}
+	if len(common) == 0 {
+		return nil // nil, not [], so Required (omitzero) is omitted
+	}
 	return common
 }
 
