@@ -504,9 +504,9 @@ type OpenAIChatAssistantMessage struct {
 	// ReasoningAlias and ReasoningDetails capture the other two spellings callers use to
 	// replay assistant reasoning: OpenRouter-style "reasoning" and "reasoning_details".
 	//
-	// ConvertBifrostMessagesToOpenAIMessages never populates them, so omitempty keeps them
-	// off the wire; the one exception is ToOpenAIChatRequest setting signed or encrypted
-	// ReasoningDetails for OpenRouter, which replays them upstream. Read them via ConvertOpenAIMessagesToBifrostMessages,
+	// ConvertBifrostMessagesToOpenAIMessages never populates them, so omitempty keeps
+	// them off the wire; ToOpenAIChatRequest sets ReasoningDetails for OpenRouter only
+	// (keepsReasoningDetails). Read them via ConvertOpenAIMessagesToBifrostMessages,
 	// which folds them into the Bifrost schema.
 	ReasoningAlias   *string                        `json:"reasoning,omitempty"`
 	ReasoningDetails []schemas.ChatReasoningDetails `json:"reasoning_details,omitempty"`
@@ -1310,6 +1310,63 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 // underlying model, so MarshalJSON keeps the block, tool-call and tool markers for it.
 func (req *OpenAIChatRequest) keepsCacheControl() bool {
 	return req.Provider == schemas.OpenRouter
+}
+
+// keepsReasoningDetails: OpenRouter takes replayed reasoning_details on an assistant
+// message and forwards them, signatures included, to the underlying model.
+func (req *OpenAIChatRequest) keepsReasoningDetails() bool {
+	return req.keepsCacheControl()
+}
+
+// carryReasoningDetails puts each input message's replayed reasoning details on its
+// wire message, whole, when one of them carries a signature or encrypted data. A message
+// whose details are all unsigned text adds nothing reasoning_content lacks and can become
+// an unsigned Claude thinking block, which Anthropic rejects, so it is not carried. out is
+// ConvertBifrostMessagesToOpenAIMessages(in): index-aligned, and its assistant structs are
+// its own, so the caller's input is never written. It reports a message left uncarried
+// whose details reasoning_content cannot hold (assistantReasoningLost).
+func carryReasoningDetails(out []OpenAIMessage, in []schemas.ChatMessage) (lost bool) {
+	for i := range in {
+		am := in[i].ChatAssistantMessage
+		if am == nil || len(am.ReasoningDetails) == 0 || out[i].OpenAIChatAssistantMessage == nil {
+			continue
+		}
+		if slices.ContainsFunc(am.ReasoningDetails, func(d schemas.ChatReasoningDetails) bool {
+			return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
+		}) {
+			out[i].OpenAIChatAssistantMessage.ReasoningDetails = am.ReasoningDetails
+		} else if assistantReasoningLost(am) {
+			lost = true
+		}
+	}
+	return lost
+}
+
+// reasoningDetailsLost reports a replayed reasoning detail the OpenAI wire cannot
+// carry: it has reasoning_content only, one text, so a signature, an encrypted token,
+// a summary or a second text is dropped. A single bare text is the one
+// reasoning_content already carries.
+func reasoningDetailsLost(msgs []schemas.ChatMessage) bool {
+	for i := range msgs {
+		if am := msgs[i].ChatAssistantMessage; am != nil && assistantReasoningLost(am) {
+			return true
+		}
+	}
+	return false
+}
+
+// assistantReasoningLost is reasoningDetailsLost for one assistant message.
+func assistantReasoningLost(am *schemas.ChatAssistantMessage) bool {
+	texts := 0
+	for _, d := range am.ReasoningDetails {
+		if d.Signature != nil && *d.Signature != "" || d.Data != nil || d.Summary != nil {
+			return true
+		}
+		if d.Text != nil && *d.Text != "" {
+			texts++
+		}
+	}
+	return texts > 1
 }
 
 // chatCacheControlLost reports a cache_control marker MarshalJSON will not carry:
