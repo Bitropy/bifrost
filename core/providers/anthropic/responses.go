@@ -5184,13 +5184,19 @@ func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 		}
 		if bifrostReq.Params.Text != nil {
+			thinkingEnabled := bifrostReq.Params.Reasoning != nil &&
+				(bifrostReq.Params.Reasoning.MaxTokens != nil ||
+					(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
+			unforceable := thinkingEnabled || !forcedToolChoiceSupported
 			synthetic := ProviderRequiresSyntheticStructuredOutput(familyProvider)
 			// Citations cannot be used together with Structured Outputs in anthropic.
-			hasCitationsEnabled := !synthetic && responsesInputHasCitations(bifrostReq.Input)
-			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
+			hasCitations := responsesInputHasCitations(bifrostReq.Input)
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format) unless the key opts in, so convert to a tool instead.
-			if synthetic && !native {
+			// (output_config.format) unless the key opts in, so convert to a tool instead;
+			// Vertex also takes the format where the stand-in cannot be forced, except beside citations.
+			native := !synthetic || (nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)) ||
+				(!hasCitations && vertexTakesNativeStructuredOutput(familyProvider, caps, unforceable))
+			if !native {
 				if bifrostReq.Params.Text.Format != nil {
 					responseFormatTool, err := convertResponsesTextFormatToTool(ctx, bifrostReq.Params.Text)
 					if err != nil {
@@ -5201,10 +5207,7 @@ func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 							anthropicReq.Tools = []AnthropicTool{}
 						}
 						anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
-						thinkingEnabled := bifrostReq.Params.Reasoning != nil &&
-							(bifrostReq.Params.Reasoning.MaxTokens != nil ||
-								(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
-						if !thinkingEnabled && forcedToolChoiceSupported {
+						if !unforceable {
 							anthropicReq.ToolChoice = &AnthropicToolChoice{
 								Type: "tool",
 								Name: responseFormatTool.Name,
@@ -5214,14 +5217,9 @@ func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 						}
 					}
 				}
-			} else if !hasCitationsEnabled {
+			} else if synthetic || !hasCitations {
 				// Use GA structured outputs (output_config.format) instead of beta (output_format)
-				outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
-				if outputFormat != nil {
-					anthropicReq.OutputConfig = &AnthropicOutputConfig{
-						Format: outputFormat,
-					}
-				}
+				setFormatOnOutputConfig(anthropicReq, convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text))
 			}
 		}
 		if bifrostReq.Params.Reasoning != nil {

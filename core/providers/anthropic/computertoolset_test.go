@@ -349,7 +349,7 @@ func TestComputerToolset_Haiku55GetsAnAcceptedComputerTool(t *testing.T) {
 	for _, tc := range cases {
 		caps := schemas.ResolveModelCaps(tc.provider, tc.model)
 		t.Run(string(tc.provider)+"/responses", func(t *testing.T) {
-			tool := convertBifrostToolToAnthropic(caps, &schemas.ResponsesTool{
+			tool := convertBifrostToolToAnthropic(nil, caps, &schemas.ResponsesTool{
 				Type: schemas.ResponsesToolTypeComputerUsePreview,
 				ResponsesToolComputerUsePreview: &schemas.ResponsesToolComputerUsePreview{
 					Environment: "browser", DisplayWidth: 1024, DisplayHeight: 768,
