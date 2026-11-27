@@ -5188,15 +5188,9 @@ func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 				(bifrostReq.Params.Reasoning.MaxTokens != nil ||
 					(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 			unforceable := thinkingEnabled || !forcedToolChoiceSupported
-			synthetic := ProviderRequiresSyntheticStructuredOutput(familyProvider)
-			// Citations cannot be used together with Structured Outputs in anthropic.
-			hasCitations := responsesInputHasCitations(bifrostReq.Input)
-			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format) unless the key opts in, so convert to a tool instead;
-			// Vertex also takes the format where the stand-in cannot be forced, except beside citations.
-			native := !synthetic || (nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)) ||
-				(!hasCitations && vertexTakesNativeStructuredOutput(familyProvider, caps, unforceable))
-			if !native {
+			optedIn := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
+			switch routeStructuredOutput(familyProvider, caps, optedIn, unforceable, responsesInputHasCitations(bifrostReq.Input)) {
+			case structuredOutputStandIn:
 				if bifrostReq.Params.Text.Format != nil {
 					responseFormatTool, err := convertResponsesTextFormatToTool(ctx, bifrostReq.Params.Text)
 					if err != nil {
@@ -5217,7 +5211,7 @@ func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 						}
 					}
 				}
-			} else if synthetic || !hasCitations {
+			case structuredOutputNative:
 				// Use GA structured outputs (output_config.format) instead of beta (output_format)
 				setFormatOnOutputConfig(anthropicReq, convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text))
 			}
