@@ -367,3 +367,23 @@ func TestCollectToolSchemaReferences(t *testing.T) {
 		t.Fatal("a literal value is not a reference")
 	}
 }
+
+// Not parallel: KeepRootSchemaComposition is process-wide.
+func TestFlattenRootCompositionIfKeepRootSchemaComposition(t *testing.T) {
+	var params ToolFunctionParameters
+	if err := Unmarshal([]byte(`{"anyOf":[
+		{"type":"object","properties":{"a":{"type":"string"}}},
+		{"type":"object","properties":{"b":{"type":"integer"}}}
+	]}`), &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	t.Cleanup(func() { SetKeepRootSchemaComposition(false) })
+
+	if flat := FlattenRootCompositionIf(&params, true); flat == &params || flat.AnyOf != nil {
+		t.Fatalf("flag off: got %+v, want the root union flattened", flat)
+	}
+	SetKeepRootSchemaComposition(true)
+	if got := FlattenRootCompositionIf(&params, true); got != &params {
+		t.Fatalf("flag on: got %+v, want the schema as declared", got)
+	}
+}
