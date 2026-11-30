@@ -432,6 +432,9 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 
 	bifrost.dropExcessRequests.Store(config.DropExcessRequests)
 	bifrost.skipPromptUsageEstimation.Store(config.SkipPromptUsageEstimation)
+	if config.KeepRootSchemaComposition {
+		schemas.SetKeepRootSchemaComposition(true)
+	}
 	bifrost.configureUsageEstimationTokenizers(config.UsageEstimationTokenizers)
 
 	if bifrost.keySelector == nil {
@@ -610,6 +613,9 @@ func (bifrost *Bifrost) setModelCatalogOnContext(ctx *schemas.BifrostContext) {
 func (bifrost *Bifrost) ReloadConfig(config schemas.BifrostConfig) error {
 	bifrost.dropExcessRequests.Store(config.DropExcessRequests)
 	bifrost.skipPromptUsageEstimation.Store(config.SkipPromptUsageEstimation)
+	if config.KeepRootSchemaComposition {
+		schemas.SetKeepRootSchemaComposition(true)
+	}
 	bifrost.configureUsageEstimationTokenizers(config.UsageEstimationTokenizers)
 	return nil
 }

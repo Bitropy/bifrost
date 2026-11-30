@@ -53,6 +53,13 @@ type BifrostConfig struct {
 	// (completion estimation and provider-reported usage are unchanged). For embedders
 	// whose requests do not hold the prompt text, or that bill without the estimate.
 	SkipPromptUsageEstimation bool
+	// KeepRootSchemaComposition sends a function tool's root oneOf/anyOf/allOf as declared on
+	// every provider converter that would otherwise flatten it for the model (OpenAI and Azure
+	// Chat Completions, OpenAI Responses, Gemini, Bedrock non-Claude). For embedders that adapt
+	// tool schemas themselves and report each change. Claude's input_schema normalization and
+	// code-mode stubs still flatten. Process-wide and one-way: once an Init or ReloadConfig sets
+	// it, it stays set for the process, so another instance cannot switch it back off.
+	KeepRootSchemaComposition bool
 }
 
 // ModelProvider represents the different AI model providers supported by Bifrost.
