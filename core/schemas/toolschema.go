@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 )
 
 // ErrToolSchemaTooComplex reports a root composition FlattenRootComposition will not expand.
@@ -29,11 +30,20 @@ type compositionBranch struct {
 	additionalPropertiesFalse bool
 }
 
+// keepRootSchemaComposition is BifrostConfig.KeepRootSchemaComposition. It is process-wide
+// because the provider converters that consult it see no Bifrost instance.
+var keepRootSchemaComposition atomic.Bool
+
+// SetKeepRootSchemaComposition sets the process-wide BifrostConfig.KeepRootSchemaComposition;
+// Init and ReloadConfig call it only to turn it on.
+func SetKeepRootSchemaComposition(keep bool) { keepRootSchemaComposition.Store(keep) }
+
 // FlattenRootCompositionIf returns params with its root oneOf/anyOf/allOf flattened when
 // flatten is set, for providers or models that reject or ignore a root composition. A
 // schema too complex to flatten is returned as declared, so the provider answers for it.
+// With KeepRootSchemaComposition set it always returns params as declared.
 func FlattenRootCompositionIf(params *ToolFunctionParameters, flatten bool) *ToolFunctionParameters {
-	if !flatten {
+	if !flatten || keepRootSchemaComposition.Load() {
 		return params
 	}
 	flat, err := FlattenRootComposition(params)
