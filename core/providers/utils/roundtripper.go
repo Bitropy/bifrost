@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
 
@@ -173,7 +174,11 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 
 	// Setting a deadline fails with "use of closed network connection" when the
 	// watcher closed the socket a moment ago; classify turns that into ctx.Err().
-	if err = conn.SetReadDeadline(deadlineFor(hc.ReadTimeout, ctx)); err != nil {
+	readTimeout := hc.ReadTimeout
+	if d, ok := ctx.Value(schemas.BifrostContextKeyStreamResponseHeaderTimeout).(time.Duration); ok && d > 0 && resp.StreamBody {
+		readTimeout = d
+	}
+	if err = conn.SetReadDeadline(deadlineFor(readTimeout, ctx)); err != nil {
 		hc.CloseConn(cc)
 		return retryOn(err), watcher.classify(err)
 	}

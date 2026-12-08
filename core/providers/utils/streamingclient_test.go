@@ -1136,3 +1136,52 @@ func TestTrimIncompleteRune(t *testing.T) {
 		})
 	}
 }
+
+// TestStreamResponseHeaderTimeout_ReplacesReadTimeoutForStreamsOnly pins the
+// context key: a streamed response waits the key's duration for headers, past
+// the client ReadTimeout, while a buffered response on the same context keeps
+// the ReadTimeout.
+func TestStreamResponseHeaderTimeout_ReplacesReadTimeoutForStreamsOnly(t *testing.T) {
+	const readTimeout, headerTimeout = 100 * time.Millisecond, 800 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		stream   bool
+		min, max time.Duration
+	}{
+		{name: "stream", stream: true, min: headerTimeout - 50*time.Millisecond, max: 3 * time.Second},
+		{name: "unary", stream: false, min: 0, max: headerTimeout - 50*time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newSilentUpstream(t)
+			base := &fasthttp.Client{ReadTimeout: readTimeout, WriteTimeout: readTimeout}
+			ConfigureDialer(base, true)
+			client := base
+			if tc.stream {
+				client = BuildStreamingClient(base)
+			}
+			cctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := context.WithValue(cctx, schemas.BifrostContextKeyStreamResponseHeaderTimeout, headerTimeout)
+			req, resp := newSilentStreamingRequest(upstream.URL())
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+
+			start := time.Now()
+			var err error
+			if tc.stream {
+				err = DoStreamingRequest(ctx, client, req, resp)
+			} else {
+				unbind := bindRequestContext(req, ctx)
+				err = client.Do(req, resp)
+				unbind()
+			}
+			elapsed := time.Since(start)
+			if !errors.Is(err, fasthttp.ErrTimeout) {
+				t.Fatalf("error = %v, want fasthttp.ErrTimeout", err)
+			}
+			if elapsed < tc.min || elapsed > tc.max {
+				t.Fatalf("header wait = %v, want within [%v, %v]", elapsed, tc.min, tc.max)
+			}
+		})
+	}
+}
