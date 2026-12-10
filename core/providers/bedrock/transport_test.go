@@ -569,14 +569,15 @@ func testTextCompletionRequest() *schemas.BifrostTextCompletionRequest {
 // testResponsesRequest returns a minimal BifrostResponsesRequest for streaming tests.
 func TestConverseStreamRequiresMessageStop(t *testing.T) {
 	testCases := []struct {
-		name      string
-		payloads  []string
-		wantError bool
+		name             string
+		payloads         []string
+		wantError        bool
+		wantBilledTokens int // 0: nothing billed
 	}{
 		{name: "empty", wantError: true},
 		{name: "unrecognized", payloads: []string{`{"unexpected":"upstream failure"}`}, wantError: true},
 		{name: "partial", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`}, wantError: true},
-		{name: "usage_without_stop", payloads: []string{`{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}, wantError: true},
+		{name: "usage_without_stop", payloads: []string{`{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}, wantError: true, wantBilledTokens: 2},
 		{name: "completed", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`, `{"stopReason":"end_turn"}`, `{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}},
 		{name: "filtered", payloads: []string{`{"role":"assistant"}`, `{"stopReason":"guardrail_intervened"}`}},
 	}
@@ -640,9 +641,13 @@ func TestConverseStreamRequiresMessageStop(t *testing.T) {
 					if len(testCase.payloads) > 0 {
 						assert.NotNil(t, streamError.ExtraFields.RawResponse)
 					}
-					if testCase.name == "usage_without_stop" {
+					// A stream cut before messageStop bills the usage Bedrock reported, and
+					// nothing when it reported none.
+					if testCase.wantBilledTokens == 0 {
+						assert.Nil(t, streamError.ExtraFields.BilledUsage)
+					} else {
 						require.NotNil(t, streamError.ExtraFields.BilledUsage)
-						assert.Equal(t, 2, streamError.ExtraFields.BilledUsage.TotalTokens)
+						assert.Equal(t, testCase.wantBilledTokens, streamError.ExtraFields.BilledUsage.TotalTokens)
 					}
 				} else {
 					assert.Nil(t, streamError)
