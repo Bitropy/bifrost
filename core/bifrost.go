@@ -191,8 +191,8 @@ type Bifrost struct {
 // To close pq.queue safely you would need a sender-side WaitGroup so that
 // signalClosing could wait for every in-flight producer to finish, holding
 // shutdown on the slowest sender. The one sender-side step that does exist,
-// wakeQueue, is a short uncontended section under pq.mu that starts workers and
-// never blocks; it does not make closing pq.queue safe.
+// wakeQueue, is a short section under pq.mu that starts workers and never waits
+// on a worker or the queue; it does not make closing pq.queue safe.
 //
 // Instead, pq.done is the sole shutdown signal. Receiving from a closed channel
 // is always safe (returns the zero value immediately), so:
@@ -220,7 +220,7 @@ type ProviderQueue struct {
 	maxWorkers  int           // 0: not configured yet, no worker starts
 	workers     int           // live workers
 	idle        int           // of those, workers not holding a request
-	idleTimeout time.Duration // set by configureWorkers; 0 (hand-built queue): a worker never exits while the queue is open
+	idleTimeout time.Duration // set by configureWorkers
 	startWorker func()        // adds to the queue's wait group and starts one worker
 }
 
@@ -4630,13 +4630,7 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	}
 
 	// Step 2: Create new ProviderQueue and wait group with updated settings.
-	// Defaults first, so a zero BufferSize never builds an unbuffered queue.
-	providerConfig.CheckAndSetDefaults()
-	newPq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, providerConfig.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
-	}
+	newPq := newProviderQueue(providerConfig)
 	newWaitGroup := &sync.WaitGroup{}
 
 	// Step 3: Atomically replace the provider in the providers slice before new
@@ -4693,7 +4687,7 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		providerConfig.ConcurrencyAndBufferSize.Concurrency,
 		providerKey,
 		providerConfig.ConcurrencyAndBufferSize.BufferSize)
-	bifrost.startProviderWorkers(provider, providerConfig, newPq, newWaitGroup)
+	bifrost.configureProviderWorkers(provider, providerConfig, newPq, newWaitGroup)
 
 	// Step 5: Transfer buffered requests from the old queue to the new queue BEFORE
 	// signalling workers to stop. Old workers are still running and may consume some
@@ -5559,19 +5553,10 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 }
 
 // prepareProvider sets up a provider with its configuration, keys, and worker channels.
-// It initializes the request queue and configures its workers, which start on demand
-// (or up front for an unbuffered queue).
+// It initializes the request queue and configures its workers, which start on demand.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
-	// Defaults first: the constructor below applies them too, but only after the
-	// queue is built, and a zero BufferSize would make it unbuffered.
-	config.CheckAndSetDefaults()
-	// Create ProviderQueue with lifecycle management
-	pq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
-	}
+	pq := newProviderQueue(config)
 
 	bifrost.requestQueues.Store(providerKey, pq)
 
@@ -5603,9 +5588,21 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	schemas.RegisterKnownProvider(providerKey)
 
-	bifrost.startProviderWorkers(provider, config, pq, currentWaitGroup)
+	bifrost.configureProviderWorkers(provider, config, pq, currentWaitGroup)
 
 	return nil
+}
+
+// newProviderQueue builds a provider's queue. It applies the config defaults
+// first, as the provider constructor would, because a queue is never unbuffered:
+// workers start only after a send, and a send on an unbuffered queue completes
+// only once a worker receives.
+func newProviderQueue(config *schemas.ProviderConfig) *ProviderQueue {
+	config.CheckAndSetDefaults()
+	return &ProviderQueue{
+		queue: make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
+		done:  make(chan struct{}),
+	}
 }
 
 // getProviderQueue returns the ProviderQueue for a given provider key.

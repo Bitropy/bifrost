@@ -13,9 +13,10 @@ import (
 // often a bursty provider restarts them.
 var providerWorkerIdleTimeout = 10 * time.Second
 
-// startProviderWorkers configures pq so that workers start when requests are
-// queued, up to Concurrency, and exit after providerWorkerIdleTimeout without work.
-func (bifrost *Bifrost) startProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
+// configureProviderWorkers configures pq so that workers start when requests are
+// queued, up to Concurrency, and exit after providerWorkerIdleTimeout without
+// work. It starts none itself unless a request is already queued.
+func (bifrost *Bifrost) configureProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
 	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, func() {
 		wg.Add(1)
 		go bifrost.requestWorker(provider, config, pq, wg)
@@ -106,22 +107,16 @@ func (pq *ProviderQueue) saturated() bool {
 // holds a request.
 type providerWorker struct {
 	pq    *ProviderQueue
-	timer *time.Timer // nil on a queue built without configureWorkers: its workers never retire
+	timer *time.Timer
 	busy  bool
 }
 
 func (pq *ProviderQueue) newWorker() providerWorker {
-	w := providerWorker{pq: pq}
-	if pq.idleTimeout > 0 {
-		w.timer = time.NewTimer(pq.idleTimeout)
-	}
-	return w
+	return providerWorker{pq: pq, timer: time.NewTimer(pq.idleTimeout)}
 }
 
 func (w *providerWorker) stop() {
-	if w.timer != nil {
-		w.timer.Stop()
-	}
+	w.timer.Stop()
 }
 
 // next returns the worker's next request, or nil when the worker must exit: the
@@ -146,11 +141,7 @@ func (w *providerWorker) next(bifrost *Bifrost) *ChannelMessage {
 
 func (w *providerWorker) wait(bifrost *Bifrost) *ChannelMessage {
 	pq := w.pq
-	var idle <-chan time.Time
-	if w.timer != nil {
-		w.timer.Reset(pq.idleTimeout)
-		idle = w.timer.C
-	}
+	w.timer.Reset(pq.idleTimeout)
 	for {
 		select {
 		case r := <-pq.queue:
@@ -159,7 +150,7 @@ func (w *providerWorker) wait(bifrost *Bifrost) *ChannelMessage {
 			// Answer buffered requests so their callers are not left waiting.
 			bifrost.drainQueueWithErrors(pq)
 			return nil
-		case <-idle:
+		case <-w.timer.C:
 			if pq.retireIdleWorker() {
 				return nil
 			}
