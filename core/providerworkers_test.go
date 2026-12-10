@@ -266,6 +266,26 @@ func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
 	}
 }
 
+// A send that lands on a closing queue after its last drain gets the shutdown
+// error from its own producer instead of waiting for its deadline.
+func TestProviderWorkers_ProducerDrainsClosingQueue(t *testing.T) {
+	b := &Bifrost{}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{}), maxWorkers: 4}
+	pq.startWorker = func() { t.Fatal("a worker started on a closing queue") }
+	pq.signalClosing()
+	msg := &ChannelMessage{Err: make(chan schemas.BifrostError, 1)}
+	pq.queue <- msg
+	b.wakeQueue(pq)
+	select {
+	case err := <-msg.Err:
+		if err.Error == nil || err.Error.Message != "provider is shutting down" {
+			t.Fatalf("got %+v, want the shutdown error", err.Error)
+		}
+	default:
+		t.Fatal("the queued request got no error: it would wait for its deadline")
+	}
+}
+
 // No worker starts once the queue is closing, so no WaitGroup.Add can follow the
 // Wait that RemoveProvider, UpdateProvider and Shutdown run after signalClosing.
 func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
@@ -321,6 +341,18 @@ func TestProviderWorkers_StressEnqueueRacesRetire(t *testing.T) {
 
 // DropExcessRequests drops a request only when Concurrency workers run and the
 // buffer is full, as with a pool that started all its workers up front.
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
 func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	up, server := newGatedUpstream(t)
 	client := newWorkerTestClient(t, server.URL, 2, 1, nil)
@@ -332,8 +364,8 @@ func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	for range 2 {
 		go func() { results <- sendChat(client) }()
 	}
-	<-up.arrived
-	<-up.arrived
+	recvWithin(t, up.arrived, "the first request upstream")
+	recvWithin(t, up.arrived, "the second request upstream")
 
 	// Both workers are busy: the third waits in the buffer, the fourth is dropped.
 	go func() { results <- sendChat(client) }()
@@ -345,7 +377,7 @@ func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	}
 	close(up.release)
 	for range 3 {
-		if err := <-results; err != nil {
+		if err := recvWithin(t, results, "a queued request's result"); err != nil {
 			t.Fatalf("a request within the limit failed: %s", err.Error.Message)
 		}
 	}

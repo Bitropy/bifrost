@@ -59,6 +59,15 @@ func (pq *ProviderQueue) wake() (closing bool) {
 	return pq.isClosing()
 }
 
+// wakeQueue runs after a producer's send. On a closing queue the send may have
+// landed after the closing drain, with no worker left to take it, so the
+// producer drains the queue itself.
+func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
+	if pq.wake() {
+		bifrost.drainQueueWithErrors(pq)
+	}
+}
+
 // startWorkersLocked never starts a worker once the queue is closing, so a
 // WaitGroup.Add never races the Wait that follows signalClosing.
 func (pq *ProviderQueue) startWorkersLocked() {
