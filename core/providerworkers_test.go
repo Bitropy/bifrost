@@ -227,7 +227,7 @@ func TestProviderWorkers_NoLostWakeup(t *testing.T) {
 				case enqueue:
 					pq.queue <- &ChannelMessage{}
 				case wake:
-					pq.wake()
+					(&Bifrost{}).wakeQueue(pq)
 				case receive:
 					<-pq.queue
 				case busy:
@@ -256,30 +256,48 @@ func TestProviderWorkers_RequestQueuedBeforeConfigure(t *testing.T) {
 	starts := 0
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{})}
 	pq.queue <- &ChannelMessage{}
-	pq.wake()
-	pq.configureWorkers(4, time.Second, false, func() { starts++ })
+	(&Bifrost{}).wakeQueue(pq)
+	pq.configureWorkers(4, func() { starts++ })
 	if w, i := pq.workerCounts(); starts != 1 || w != 1 || i != 1 {
 		t.Fatalf("started %d, workers %d, idle %d; want 1 worker for the queued request", starts, w, i)
 	}
 }
 
-// The queue is built before a provider constructor may raise BufferSize in the
-// config. An unbuffered queue must start every worker up front and never retire
-// them, whatever the config says, or no send on it could ever complete.
-func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
-	b := &Bifrost{}
-	pq := &ProviderQueue{queue: make(chan *ChannelMessage), done: make(chan struct{})}
-	config := &schemas.ProviderConfig{ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 2, BufferSize: 5000}}
-	var wg sync.WaitGroup
-	b.startProviderWorkers(nil, config, pq, &wg)
-	t.Cleanup(func() { pq.signalClosing(); wg.Wait() })
-	if w, i := pq.workerCounts(); w != 2 || i != 2 || pq.idleTimeout != 0 {
-		t.Fatalf("workers %d, idle %d, idle timeout %v; want 2 idle workers that never retire", w, i, pq.idleTimeout)
+// A zero BufferSize gets the default before the queue is built, at Init and on
+// UpdateProvider, so the queue is never unbuffered: no send on one could complete,
+// because workers only start after a send.
+func TestProviderWorkers_ZeroBufferSizeGetsDefaultQueue(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, chatCompletionBody)
+	}))
+	t.Cleanup(server.Close)
+	var account *MockAccount
+	client := newWorkerTestClient(t, server.URL, 2, 0, func(a *MockAccount) { account = a })
+	steps := []struct {
+		name   string
+		update bool
+	}{{"init", false}, {"update provider", true}}
+	for _, step := range steps {
+		if step.update {
+			account.UpdateProviderConfig(schemas.OpenAI, 2, 0)
+			if err := client.UpdateProvider(schemas.OpenAI); err != nil {
+				t.Fatalf("UpdateProvider: %v", err)
+			}
+		}
+		if got := cap(providerQueue(t, client, schemas.OpenAI).queue); got != schemas.DefaultBufferSize {
+			t.Fatalf("%s: queue capacity %d, want %d", step.name, got, schemas.DefaultBufferSize)
+		}
+		if err := sendChat(client); err != nil {
+			t.Fatalf("%s: request failed: %+v", step.name, err.Error)
+		}
 	}
 }
 
 // A send that lands on a closing queue after its last drain gets the shutdown
-// error from its own producer instead of waiting for its deadline.
+// error from its own producer instead of waiting for its deadline. No worker
+// starts, so no WaitGroup.Add can follow the Wait that RemoveProvider,
+// UpdateProvider and Shutdown run after signalClosing.
 func TestProviderWorkers_ProducerDrainsClosingQueue(t *testing.T) {
 	b := &Bifrost{}
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{}), maxWorkers: 4}
@@ -295,22 +313,6 @@ func TestProviderWorkers_ProducerDrainsClosingQueue(t *testing.T) {
 		}
 	default:
 		t.Fatal("the queued request got no error: it would wait for its deadline")
-	}
-}
-
-// No worker starts once the queue is closing, so no WaitGroup.Add can follow the
-// Wait that RemoveProvider, UpdateProvider and Shutdown run after signalClosing.
-func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
-	starts := 0
-	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{}), maxWorkers: 4}
-	pq.startWorker = func() { starts++ }
-	pq.signalClosing()
-	pq.queue <- &ChannelMessage{}
-	if !pq.wake() {
-		t.Fatal("wake on a closing queue must report closing, so the producer drains its own request")
-	}
-	if starts != 0 {
-		t.Fatalf("started %d workers on a closing queue", starts)
 	}
 }
 

@@ -14,56 +14,36 @@ import (
 var providerWorkerIdleTimeout = 10 * time.Second
 
 // startProviderWorkers configures pq so that workers start when requests are
-// queued, up to Concurrency, and exit after providerWorkerIdleTimeout without
-// work. An unbuffered queue starts all workers up front and never retires them:
-// a send on it only completes when a worker is already receiving, so no producer
-// could ever trigger a start. The check reads the queue, not the config: a
-// provider constructor may raise BufferSize after the queue was built from the
-// original value.
+// queued, up to Concurrency, and exit after providerWorkerIdleTimeout without work.
 func (bifrost *Bifrost) startProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
-	eager := cap(pq.queue) == 0
-	idleTimeout := providerWorkerIdleTimeout
-	if eager {
-		idleTimeout = 0
-	}
-	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, idleTimeout, eager, func() {
+	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, func() {
 		wg.Add(1)
 		go bifrost.requestWorker(provider, config, pq, wg)
 	})
 }
 
-// configureWorkers sets up pq's workers; prestart starts all maxWorkers of them
-// now. pq is already published, so a producer may have queued a request whose
-// wake found no configuration: start workers for it here.
-func (pq *ProviderQueue) configureWorkers(maxWorkers int, idleTimeout time.Duration, prestart bool, startWorker func()) {
+// configureWorkers sets up pq's workers. pq is already published, so a producer
+// may have queued a request whose wakeQueue found no configuration: start workers for
+// it here.
+func (pq *ProviderQueue) configureWorkers(maxWorkers int, startWorker func()) {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 	pq.maxWorkers = maxWorkers
-	pq.idleTimeout = idleTimeout
+	pq.idleTimeout = providerWorkerIdleTimeout
 	pq.startWorker = startWorker
-	for prestart && pq.workers < pq.maxWorkers && !pq.isClosing() {
-		pq.startWorkerLocked()
-	}
 	pq.startWorkersLocked()
 }
 
-// wake starts workers until every queued request has an idle worker or the
-// queue runs Concurrency workers. Whoever puts a request on the queue calls it
-// after the send. It reports whether the queue is closing: the send may then have
-// landed after the closing drain, with no worker left to take it, so the caller
-// drains the queue itself.
-func (pq *ProviderQueue) wake() (closing bool) {
-	pq.mu.Lock()
-	defer pq.mu.Unlock()
-	pq.startWorkersLocked()
-	return pq.isClosing()
-}
-
-// wakeQueue runs after a producer's send. On a closing queue the send may have
-// landed after the closing drain, with no worker left to take it, so the
-// producer drains the queue itself.
+// wakeQueue runs after every send onto pq. It starts workers until every queued
+// request has an idle worker or the queue runs Concurrency workers. On a closing
+// queue the send may have landed after the closing drain, with no worker left to
+// take it, so the sender drains the queue itself.
 func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
-	if pq.wake() {
+	pq.mu.Lock()
+	pq.startWorkersLocked()
+	closing := pq.isClosing()
+	pq.mu.Unlock()
+	if closing {
 		bifrost.drainQueueWithErrors(pq)
 	}
 }
@@ -126,7 +106,7 @@ func (pq *ProviderQueue) saturated() bool {
 // holds a request.
 type providerWorker struct {
 	pq    *ProviderQueue
-	timer *time.Timer // nil when the worker never exits for being idle
+	timer *time.Timer // nil on a queue built without configureWorkers: its workers never retire
 	busy  bool
 }
 
