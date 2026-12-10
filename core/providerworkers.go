@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"runtime"
 	"sync"
 	"time"
 
@@ -13,58 +14,68 @@ import (
 // often a bursty provider restarts them.
 var providerWorkerIdleTimeout = 10 * time.Second
 
-// startProviderWorkers configures pq so that workers start when requests are
+// configureProviderWorkers configures pq so that workers start when requests are
 // queued, up to Concurrency, and exit after providerWorkerIdleTimeout without
-// work. An unbuffered queue keeps the eager pool: a send on it only completes
-// when a worker is already receiving, so no producer could ever trigger a start.
-// The check reads the queue, not the config: a provider constructor may raise
-// BufferSize after the queue was built from the original value.
-func (bifrost *Bifrost) startProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
-	if cap(pq.queue) == 0 {
-		for range config.ConcurrencyAndBufferSize.Concurrency {
-			wg.Add(1)
-			go bifrost.requestWorker(provider, config, pq, wg)
-		}
-		return
-	}
-	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, providerWorkerIdleTimeout, func() {
+// work. It starts none itself unless a request is already queued.
+func (bifrost *Bifrost) configureProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
+	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, func() {
 		wg.Add(1)
 		go bifrost.requestWorker(provider, config, pq, wg)
 	})
 }
 
-// configureWorkers turns on on-demand workers for pq. pq is already published, so
-// a producer may have queued a request whose wake found no configuration: start
-// workers for it here.
-func (pq *ProviderQueue) configureWorkers(maxWorkers int, idleTimeout time.Duration, startWorker func()) {
+// configureWorkers sets up pq's workers. pq is already published, so a producer
+// may have queued a request whose wakeQueue found no configuration: start workers for
+// it here.
+func (pq *ProviderQueue) configureWorkers(maxWorkers int, startWorker func()) {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 	pq.maxWorkers = maxWorkers
-	pq.idleTimeout = idleTimeout
+	pq.idleTimeout = providerWorkerIdleTimeout
 	pq.startWorker = startWorker
 	pq.startWorkersLocked()
 }
 
-// wake starts workers until every queued request has an idle worker or the
-// queue runs Concurrency workers. Whoever puts a request on the queue calls it
-// after the send. It reports whether the queue is closing: the send may then have
-// landed after the closing drain, with no worker left to take it, so the caller
-// drains the queue itself.
-func (pq *ProviderQueue) wake() (closing bool) {
+// wakeQueue runs after every send onto pq. It starts workers until every queued
+// request has an idle worker or the queue runs Concurrency workers. On a closing
+// queue the send may have landed after the closing drain, with no worker left to
+// take it, so the sender drains the queue itself.
+func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
 	pq.mu.Lock()
-	defer pq.mu.Unlock()
-	if pq.maxWorkers > 0 {
-		pq.startWorkersLocked()
+	pq.startWorkersLocked()
+	closing := pq.isClosing()
+	pq.mu.Unlock()
+	if closing {
+		bifrost.drainQueueWithErrors(pq)
 	}
-	return pq.isClosing()
 }
 
-// wakeQueue runs after a producer's send. On a closing queue the send may have
-// landed after the closing drain, with no worker left to take it, so the
-// producer drains the queue itself.
-func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
-	if pq.wake() {
-		bifrost.drainQueueWithErrors(pq)
+// sendOrDrop is the DropExcessRequests send, after a non-blocking send found the
+// buffer full. It drops only once the queue runs Concurrency workers. Below
+// that, the producer whose request filled the buffer may not have woken the
+// queue yet, so this one wakes it and retries the send instead of blocking until
+// a busy worker frees a slot.
+func (bifrost *Bifrost) sendOrDrop(ctx *schemas.BifrostContext, pq *ProviderQueue, msg *ChannelMessage) *schemas.BifrostError {
+	for {
+		if pq.saturated() {
+			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
+			return newBifrostQueueFullError()
+		}
+		if pq.isClosing() {
+			return newBifrostErrorFromMsg("provider is shutting down")
+		}
+		bifrost.wakeQueue(pq)
+		select {
+		case pq.queue <- msg:
+			return nil
+		case <-pq.done:
+			return newBifrostErrorFromMsg("provider is shutting down")
+		case <-ctx.Done():
+			return newBifrostCtxDoneError(ctx, "while waiting for queue space")
+		default:
+			// The woken workers have yet to take the queued requests.
+			runtime.Gosched()
+		}
 	}
 }
 
@@ -72,18 +83,19 @@ func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
 // WaitGroup.Add never races the Wait that follows signalClosing.
 func (pq *ProviderQueue) startWorkersLocked() {
 	for pq.idle < len(pq.queue) && pq.workers < pq.maxWorkers && !pq.isClosing() {
-		pq.workers++
-		pq.idle++ // counted idle from the start, so the next wake does not start another for the same request
-		pq.startWorker()
+		pq.startWorkerLocked()
 	}
+}
+
+func (pq *ProviderQueue) startWorkerLocked() {
+	pq.workers++
+	pq.idle++ // counted idle from the start, so the next wake does not start another for the same request
+	pq.startWorker()
 }
 
 // workerBusy is called by a worker that took a request. A producer that counted
 // this worker as idle did not start one for its own request, so the check runs again.
 func (pq *ProviderQueue) workerBusy() {
-	if pq.maxWorkers == 0 {
-		return
-	}
 	pq.mu.Lock()
 	pq.idle--
 	pq.startWorkersLocked()
@@ -92,9 +104,6 @@ func (pq *ProviderQueue) workerBusy() {
 
 // workerIdle is called by a worker that finished a request and waits for the next.
 func (pq *ProviderQueue) workerIdle() {
-	if pq.maxWorkers == 0 {
-		return
-	}
 	pq.mu.Lock()
 	pq.idle++
 	pq.mu.Unlock()
@@ -115,10 +124,67 @@ func (pq *ProviderQueue) retireIdleWorker() bool {
 }
 
 // saturated reports whether the queue already runs its maximum number of
-// workers. DropExcessRequests drops a request only then: while it is below the
-// maximum, idle workers have been started for every queued request.
+// workers, or has none configured yet. DropExcessRequests drops a request only
+// then: while it is below the maximum, idle workers have been started for every
+// queued request.
 func (pq *ProviderQueue) saturated() bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
-	return pq.maxWorkers == 0 || pq.workers >= pq.maxWorkers
+	return pq.workers >= pq.maxWorkers
+}
+
+// providerWorker is one worker's side of the pool: its idle timer and whether it
+// holds a request.
+type providerWorker struct {
+	pq    *ProviderQueue
+	timer *time.Timer
+	busy  bool
+}
+
+func (pq *ProviderQueue) newWorker() providerWorker {
+	return providerWorker{pq: pq, timer: time.NewTimer(pq.idleTimeout)}
+}
+
+func (w *providerWorker) stop() {
+	w.timer.Stop()
+}
+
+// next returns the worker's next request, or nil when the worker must exit: the
+// queue is closing, after buffered requests got an error, or the worker has been
+// idle for idleTimeout with nothing queued. It moves the worker between idle and
+// busy in the pool's counts and ends the request's queue wait.
+func (w *providerWorker) next(bifrost *Bifrost) *ChannelMessage {
+	if w.busy {
+		w.pq.workerIdle()
+		w.busy = false
+	}
+	req := w.wait(bifrost)
+	if req == nil {
+		return nil
+	}
+	bifrost.endQueueWaitSpan(req)
+	schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
+	w.pq.workerBusy()
+	w.busy = true
+	return req
+}
+
+func (w *providerWorker) wait(bifrost *Bifrost) *ChannelMessage {
+	pq := w.pq
+	w.timer.Reset(pq.idleTimeout)
+	for {
+		select {
+		case r := <-pq.queue:
+			return r
+		case <-pq.done:
+			// Answer buffered requests so their callers are not left waiting.
+			bifrost.drainQueueWithErrors(pq)
+			return nil
+		case <-w.timer.C:
+			if pq.retireIdleWorker() {
+				return nil
+			}
+			w.timer.Reset(pq.idleTimeout)
+		}
+	}
 }

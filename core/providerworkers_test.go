@@ -101,6 +101,18 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
 func sendChat(client *Bifrost) *schemas.BifrostError {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 	defer ctx.Cancel()
@@ -215,7 +227,7 @@ func TestProviderWorkers_NoLostWakeup(t *testing.T) {
 				case enqueue:
 					pq.queue <- &ChannelMessage{}
 				case wake:
-					pq.wake()
+					(&Bifrost{}).wakeQueue(pq)
 				case receive:
 					<-pq.queue
 				case busy:
@@ -244,30 +256,48 @@ func TestProviderWorkers_RequestQueuedBeforeConfigure(t *testing.T) {
 	starts := 0
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{})}
 	pq.queue <- &ChannelMessage{}
-	pq.wake()
-	pq.configureWorkers(4, time.Second, func() { starts++ })
+	(&Bifrost{}).wakeQueue(pq)
+	pq.configureWorkers(4, func() { starts++ })
 	if w, i := pq.workerCounts(); starts != 1 || w != 1 || i != 1 {
 		t.Fatalf("started %d, workers %d, idle %d; want 1 worker for the queued request", starts, w, i)
 	}
 }
 
-// The queue is built before a provider constructor may raise BufferSize in the
-// config. An unbuffered queue must get the eager pool whatever the config says,
-// or no send on it could ever complete.
-func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
-	b := &Bifrost{}
-	pq := &ProviderQueue{queue: make(chan *ChannelMessage), done: make(chan struct{})}
-	config := &schemas.ProviderConfig{ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 2, BufferSize: 5000}}
-	var wg sync.WaitGroup
-	b.startProviderWorkers(nil, config, pq, &wg)
-	t.Cleanup(func() { pq.signalClosing(); wg.Wait() })
-	if pq.maxWorkers != 0 {
-		t.Fatalf("on-demand workers on an unbuffered queue (maxWorkers %d): a send would block forever", pq.maxWorkers)
+// A zero BufferSize gets the default before the queue is built, at Init and on
+// UpdateProvider, so the queue is never unbuffered: no send on one could complete,
+// because workers only start after a send.
+func TestProviderWorkers_ZeroBufferSizeGetsDefaultQueue(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, chatCompletionBody)
+	}))
+	t.Cleanup(server.Close)
+	var account *MockAccount
+	client := newWorkerTestClient(t, server.URL, 2, 0, func(a *MockAccount) { account = a })
+	steps := []struct {
+		name   string
+		update bool
+	}{{"init", false}, {"update provider", true}}
+	for _, step := range steps {
+		if step.update {
+			account.UpdateProviderConfig(schemas.OpenAI, 2, 0)
+			if err := client.UpdateProvider(schemas.OpenAI); err != nil {
+				t.Fatalf("UpdateProvider: %v", err)
+			}
+		}
+		if got := cap(providerQueue(t, client, schemas.OpenAI).queue); got != schemas.DefaultBufferSize {
+			t.Fatalf("%s: queue capacity %d, want %d", step.name, got, schemas.DefaultBufferSize)
+		}
+		if err := sendChat(client); err != nil {
+			t.Fatalf("%s: request failed: %+v", step.name, err.Error)
+		}
 	}
 }
 
 // A send that lands on a closing queue after its last drain gets the shutdown
-// error from its own producer instead of waiting for its deadline.
+// error from its own producer instead of waiting for its deadline. No worker
+// starts, so no WaitGroup.Add can follow the Wait that RemoveProvider,
+// UpdateProvider and Shutdown run after signalClosing.
 func TestProviderWorkers_ProducerDrainsClosingQueue(t *testing.T) {
 	b := &Bifrost{}
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{}), maxWorkers: 4}
@@ -283,22 +313,6 @@ func TestProviderWorkers_ProducerDrainsClosingQueue(t *testing.T) {
 		}
 	default:
 		t.Fatal("the queued request got no error: it would wait for its deadline")
-	}
-}
-
-// No worker starts once the queue is closing, so no WaitGroup.Add can follow the
-// Wait that RemoveProvider, UpdateProvider and Shutdown run after signalClosing.
-func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
-	starts := 0
-	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{}), maxWorkers: 4}
-	pq.startWorker = func() { starts++ }
-	pq.signalClosing()
-	pq.queue <- &ChannelMessage{}
-	if !pq.wake() {
-		t.Fatal("wake on a closing queue must report closing, so the producer drains its own request")
-	}
-	if starts != 0 {
-		t.Fatalf("started %d workers on a closing queue", starts)
 	}
 }
 
@@ -341,18 +355,6 @@ func TestProviderWorkers_StressEnqueueRacesRetire(t *testing.T) {
 
 // DropExcessRequests drops a request only when Concurrency workers run and the
 // buffer is full, as with a pool that started all its workers up front.
-func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
-		var zero T
-		return zero
-	}
-}
-
 func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	up, server := newGatedUpstream(t)
 	client := newWorkerTestClient(t, server.URL, 2, 1, nil)
@@ -380,6 +382,26 @@ func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 		if err := recvWithin(t, results, "a queued request's result"); err != nil {
 			t.Fatalf("a request within the limit failed: %s", err.Error.Message)
 		}
+	}
+}
+
+// With DropExcessRequests, a producer that finds the buffer full below
+// Concurrency wakes the queue itself and drops once the pool is full, instead of
+// blocking until a busy worker frees a slot. Here the producer that filled the
+// buffer never woke it, and the worker that wake starts never receives.
+func TestProviderWorkers_SendOrDropNeverBlocksOnFullBuffer(t *testing.T) {
+	b := &Bifrost{logger: NewNoOpLogger()}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{}), maxWorkers: 2, workers: 1}
+	pq.startWorker = func() {}
+	pq.queue <- &ChannelMessage{}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+	t.Cleanup(ctx.Cancel)
+	err := b.sendOrDrop(ctx, pq, &ChannelMessage{})
+	if err == nil || err.Error == nil || err.Error.Message != newBifrostQueueFullError().Error.Message {
+		t.Fatalf("got %+v, want the queue-full drop", err)
+	}
+	if w, _ := pq.workerCounts(); w != 2 {
+		t.Fatalf("workers %d, want 2: the producer must start the worker before it drops", w)
 	}
 }
 
