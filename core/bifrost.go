@@ -215,8 +215,8 @@ type ProviderQueue struct {
 	// On-demand workers (providerworkers.go). mu orders worker starts and idle
 	// exits against each other and against signalClosing.
 	mu          sync.Mutex
-	maxWorkers  int           // 0: the caller starts the workers, none start on demand
-	workers     int           // live on-demand workers
+	maxWorkers  int           // 0: not configured yet, no worker starts
+	workers     int           // live workers
 	idle        int           // of those, workers not holding a request
 	idleTimeout time.Duration // 0: a worker never exits while the queue is open
 	startWorker func()        // adds to the queue's wait group and starts one worker
@@ -8573,55 +8573,18 @@ func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.Provi
 	ctx.SetValue(schemas.BifrostContextKeyProviderProxyConfig, proxyConfig)
 }
 
-// nextRequest waits for the next request on pq. It returns nil when the worker
-// must exit: the queue is closing, after buffered requests got an error, or the
-// worker has been idle for pq.idleTimeout with nothing queued.
-func (bifrost *Bifrost) nextRequest(pq *ProviderQueue, idleTimer *time.Timer) *ChannelMessage {
-	var idle <-chan time.Time
-	if idleTimer != nil {
-		idleTimer.Reset(pq.idleTimeout)
-		idle = idleTimer.C
-	}
-	for {
-		select {
-		case r := <-pq.queue:
-			return r
-		case <-pq.done:
-			// Answer buffered requests so their callers are not left waiting.
-			bifrost.drainQueueWithErrors(pq)
-			return nil
-		case <-idle:
-			if pq.retireIdleWorker() {
-				return nil
-			}
-			idleTimer.Reset(pq.idleTimeout)
-		}
-	}
-}
-
 // requestWorker handles incoming requests from the queue for a specific provider.
 // It manages retries, error handling, and response processing.
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
 	defer waitGroup.Done()
 
-	var idleTimer *time.Timer
-	if pq.idleTimeout > 0 {
-		idleTimer = time.NewTimer(pq.idleTimeout)
-		defer idleTimer.Stop()
-	}
-	busy := false
+	w := pq.newWorker()
+	defer w.stop()
 	for {
-		if busy {
-			pq.workerIdle()
-		}
-		req := bifrost.nextRequest(pq, idleTimer)
+		req := w.next(bifrost)
 		if req == nil {
 			return
 		}
-		bifrost.endQueueWaitSpan(req)
-		schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
-		pq.workerBusy()
-		busy = true
 
 		// "worker-setup" overhead phase: the dequeue field re-read, per-attempt
 		// base-provider resolution, and raw-capture flag computation (~a dozen ctx writes)

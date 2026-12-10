@@ -101,6 +101,18 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
 func sendChat(client *Bifrost) *schemas.BifrostError {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 	defer ctx.Cancel()
@@ -245,15 +257,15 @@ func TestProviderWorkers_RequestQueuedBeforeConfigure(t *testing.T) {
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{})}
 	pq.queue <- &ChannelMessage{}
 	pq.wake()
-	pq.configureWorkers(4, time.Second, func() { starts++ })
+	pq.configureWorkers(4, time.Second, false, func() { starts++ })
 	if w, i := pq.workerCounts(); starts != 1 || w != 1 || i != 1 {
 		t.Fatalf("started %d, workers %d, idle %d; want 1 worker for the queued request", starts, w, i)
 	}
 }
 
 // The queue is built before a provider constructor may raise BufferSize in the
-// config. An unbuffered queue must get the eager pool whatever the config says,
-// or no send on it could ever complete.
+// config. An unbuffered queue must start every worker up front and never retire
+// them, whatever the config says, or no send on it could ever complete.
 func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
 	b := &Bifrost{}
 	pq := &ProviderQueue{queue: make(chan *ChannelMessage), done: make(chan struct{})}
@@ -261,8 +273,8 @@ func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
 	var wg sync.WaitGroup
 	b.startProviderWorkers(nil, config, pq, &wg)
 	t.Cleanup(func() { pq.signalClosing(); wg.Wait() })
-	if pq.maxWorkers != 0 {
-		t.Fatalf("on-demand workers on an unbuffered queue (maxWorkers %d): a send would block forever", pq.maxWorkers)
+	if w, i := pq.workerCounts(); w != 2 || i != 2 || pq.idleTimeout != 0 {
+		t.Fatalf("workers %d, idle %d, idle timeout %v; want 2 idle workers that never retire", w, i, pq.idleTimeout)
 	}
 }
 
@@ -341,18 +353,6 @@ func TestProviderWorkers_StressEnqueueRacesRetire(t *testing.T) {
 
 // DropExcessRequests drops a request only when Concurrency workers run and the
 // buffer is full, as with a pool that started all its workers up front.
-func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
-		var zero T
-		return zero
-	}
-}
-
 func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	up, server := newGatedUpstream(t)
 	client := newWorkerTestClient(t, server.URL, 2, 1, nil)
