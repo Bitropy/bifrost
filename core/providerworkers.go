@@ -17,8 +17,10 @@ var providerWorkerIdleTimeout = 10 * time.Second
 // queued, up to Concurrency, and exit after providerWorkerIdleTimeout without
 // work. An unbuffered queue keeps the eager pool: a send on it only completes
 // when a worker is already receiving, so no producer could ever trigger a start.
+// The check reads the queue, not the config: a provider constructor may raise
+// BufferSize after the queue was built from the original value.
 func (bifrost *Bifrost) startProviderWorkers(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, wg *sync.WaitGroup) {
-	if config.ConcurrencyAndBufferSize.BufferSize == 0 {
+	if cap(pq.queue) == 0 {
 		for range config.ConcurrencyAndBufferSize.Concurrency {
 			wg.Add(1)
 			go bifrost.requestWorker(provider, config, pq, wg)
