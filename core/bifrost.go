@@ -211,6 +211,15 @@ type ProviderQueue struct {
 	done       chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
 	closing    uint32               // atomic: 0 = open, 1 = closing
 	signalOnce sync.Once
+
+	// On-demand workers (providerworkers.go). mu orders worker starts and idle
+	// exits against each other and against signalClosing.
+	mu          sync.Mutex
+	maxWorkers  int           // 0: not configured yet, no worker starts
+	workers     int           // live workers
+	idle        int           // of those, workers not holding a request
+	idleTimeout time.Duration // 0: a worker never exits while the queue is open
+	startWorker func()        // adds to the queue's wait group and starts one worker
 }
 
 func isLargePayloadPassthrough(ctx *schemas.BifrostContext) bool {
@@ -307,10 +316,12 @@ func (bifrost *Bifrost) claudeRouteBase(provider schemas.ModelProvider) schemas.
 }
 
 // signalClosing signals the closing of the provider queue.
-// This is lock-free: uses atomic store and sync.Once to safely signal shutdown.
+// sync.Once makes it idempotent; pq.mu orders it against on-demand worker starts.
 func (pq *ProviderQueue) signalClosing() {
 	pq.signalOnce.Do(func() {
+		pq.mu.Lock()
 		atomic.StoreUint32(&pq.closing, 1)
+		pq.mu.Unlock()
 		close(pq.done)
 	})
 }
@@ -4567,8 +4578,8 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 //
 // Concurrency safety — update handoff:
 // UpdateProvider holds a per-provider write lock only while publishing the new
-// provider instance, queue, and workers. It starts the new workers before the
-// old queue is signalled closed, then releases the lock before old workers are
+// provider instance, queue, and workers. It configures the new queue's workers
+// before the old queue is signalled closed, then releases the lock before old workers are
 // waited on. This avoids high-load updates blocking new requests behind the
 // provider read lock while slow in-flight old-worker requests finish.
 func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error {
@@ -4667,26 +4678,23 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		// Retrying as swapping did not work (likely due to concurrent modification)
 	}
 
-	// Step 4: Publish the new queue/wait group and start new workers before old
-	// workers are stopped. This avoids the update-induced no-worker window while
-	// still preventing new producers from seeing partial state until unlock.
+	// Step 4: Publish the new queue/wait group and configure its workers before old
+	// workers are stopped. Workers start as requests arrive; a request queued
+	// before the configuration gets a worker when it is applied.
 	bifrost.requestQueues.Store(providerKey, newPq)
 	bifrost.waitGroups.Store(providerKey, newWaitGroup)
 	bifrost.logger.Debug("stored new queue for provider %s, new producers will use it", providerKey)
 
-	bifrost.logger.Debug("starting %d new workers for provider %s with buffer size %d",
+	bifrost.logger.Debug("up to %d new workers for provider %s with buffer size %d",
 		providerConfig.ConcurrencyAndBufferSize.Concurrency,
 		providerKey,
 		providerConfig.ConcurrencyAndBufferSize.BufferSize)
-	for range providerConfig.ConcurrencyAndBufferSize.Concurrency {
-		newWaitGroup.Add(1)
-		go bifrost.requestWorker(provider, providerConfig, newPq, newWaitGroup)
-	}
+	bifrost.startProviderWorkers(provider, providerConfig, newPq, newWaitGroup)
 
 	// Step 5: Transfer buffered requests from the old queue to the new queue BEFORE
 	// signalling workers to stop. Old workers are still running and may consume some
-	// items concurrently — that is fine, they process them normally. Since new
-	// workers are already running, successful transfers can be processed immediately.
+	// items concurrently — that is fine, they process them normally. Each transfer
+	// wakes the new queue, which starts a worker for it.
 	transferredCount := 0
 	cancelledCount := 0
 	for {
@@ -4694,6 +4702,7 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		case msg := <-oldPq.queue:
 			select {
 			case newPq.queue <- msg:
+				newPq.wake()
 				transferredCount++
 			default:
 				// newPq is full — cancel this message and all remaining in oldPq.
@@ -5546,7 +5555,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 }
 
 // prepareProvider sets up a provider with its configuration, keys, and worker channels.
-// It initializes the request queue and starts worker goroutines for processing requests.
+// It initializes the request queue and configures its workers, which start on demand
+// (or up front for an unbuffered queue).
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
 	// Create ProviderQueue with lifecycle management
@@ -5586,10 +5596,7 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	schemas.RegisterKnownProvider(providerKey)
 
-	for range config.ConcurrencyAndBufferSize.Concurrency {
-		currentWaitGroup.Add(1)
-		go bifrost.requestWorker(provider, config, pq, currentWaitGroup)
-	}
+	bifrost.startProviderWorkers(provider, config, pq, currentWaitGroup)
 
 	return nil
 }
@@ -6882,7 +6889,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() {
+		if bifrost.dropExcessRequests.Load() && pq.saturated() {
 			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
 		}
@@ -6899,6 +6906,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
+	bifrost.wakeQueue(pq)
 
 	var result *schemas.BifrostResponse
 	var resp *schemas.BifrostResponse
@@ -7283,7 +7291,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() {
+		if bifrost.dropExcessRequests.Load() && pq.saturated() {
 			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
 		}
@@ -7300,6 +7308,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
+	bifrost.wakeQueue(pq)
 
 	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		bifrost.releaseChannelMessage(msg)
@@ -8569,37 +8578,12 @@ func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.Provi
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
 	defer waitGroup.Done()
 
+	w := pq.newWorker()
+	defer w.stop()
 	for {
-		var req *ChannelMessage
-		select {
-		case r := <-pq.queue:
-			req = r
-			bifrost.endQueueWaitSpan(req)
-			schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
-		case <-pq.done:
-			// Provider is shutting down. Drain any buffered requests and send
-			// back errors so callers are not left blocked on their response channel.
-			for {
-				select {
-				case r := <-pq.queue:
-					// Draining a still-open queue-wait span: close it before discarding.
-					bifrost.endQueueWaitSpan(r)
-					provKey, mod, _ := r.GetRequestFields()
-					bifrost.sendWorkerError(r, schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: "provider is shutting down",
-						},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               provKey,
-							OriginalModelRequested: mod,
-						},
-					})
-				default:
-					return
-				}
-			}
+		req := w.next(bifrost)
+		if req == nil {
+			return
 		}
 
 		// "worker-setup" overhead phase: the dequeue field re-read, per-attempt
@@ -11611,20 +11595,10 @@ func (bifrost *Bifrost) getChannelMessage(req schemas.BifrostRequest) *ChannelMe
 }
 
 // drainQueueWithErrors drains all buffered messages from pq and sends each a
-// "provider is shutting down" error. It must be called after all workers for
-// the queue have exited (i.e. after wg.Wait()) to cover the TOCTOU window:
-// a producer that passed isClosing() just before signalClosing fired can still
-// win the `case pq.queue <- msg` branch in tryRequest, landing a message in
-// the queue after the last worker's drain loop already exited via `default:`.
-// Without this sweep, those callers block forever on <-msg.Response / <-msg.Err.
-//
-// Residual TOCTOU window (known limitation): this sweep runs exactly once via
-// a non-blocking `select { default: }`. A producer that deposits a message
-// after the sweep's `default:` branch exits has no worker and no sweep to drain
-// it — the caller will block until its own context is cancelled. Fully closing
-// this window requires a sender-side reference count (so the last producer can
-// signal "queue is fully idle"), which is intentionally not implemented because
-// it would add per-send atomic overhead on the hot path.
+// "provider is shutting down" error. Workers run it when the queue closes, the
+// old-worker cleanup runs it after they exit, and a producer runs it when its
+// send landed on a closing queue (wake reports closing): that last call covers a
+// send that lands after both other sweeps, which no worker would ever take.
 func (bifrost *Bifrost) drainQueueWithErrors(pq *ProviderQueue) {
 	for {
 		select {
