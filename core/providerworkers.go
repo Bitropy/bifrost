@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"runtime"
 	"sync"
 	"time"
 
@@ -46,6 +47,35 @@ func (bifrost *Bifrost) wakeQueue(pq *ProviderQueue) {
 	pq.mu.Unlock()
 	if closing {
 		bifrost.drainQueueWithErrors(pq)
+	}
+}
+
+// sendOrDrop is the DropExcessRequests send, after a non-blocking send found the
+// buffer full. It drops only once the queue runs Concurrency workers. Below
+// that, the producer whose request filled the buffer may not have woken the
+// queue yet, so this one wakes it and retries the send instead of blocking until
+// a busy worker frees a slot.
+func (bifrost *Bifrost) sendOrDrop(ctx *schemas.BifrostContext, pq *ProviderQueue, msg *ChannelMessage) *schemas.BifrostError {
+	for {
+		if pq.saturated() {
+			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
+			return newBifrostQueueFullError()
+		}
+		if pq.isClosing() {
+			return newBifrostErrorFromMsg("provider is shutting down")
+		}
+		bifrost.wakeQueue(pq)
+		select {
+		case pq.queue <- msg:
+			return nil
+		case <-pq.done:
+			return newBifrostErrorFromMsg("provider is shutting down")
+		case <-ctx.Done():
+			return newBifrostCtxDoneError(ctx, "while waiting for queue space")
+		default:
+			// The woken workers have yet to take the queued requests.
+			runtime.Gosched()
+		}
 	}
 }
 
