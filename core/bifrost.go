@@ -6913,7 +6913,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
-	pq.wake()
+	if pq.wake() {
+		bifrost.drainQueueWithErrors(pq)
+	}
 
 	var result *schemas.BifrostResponse
 	var resp *schemas.BifrostResponse
@@ -7315,7 +7317,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
-	pq.wake()
+	if pq.wake() {
+		bifrost.drainQueueWithErrors(pq)
+	}
 
 	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		bifrost.releaseChannelMessage(msg)
@@ -11686,20 +11690,10 @@ func (bifrost *Bifrost) getChannelMessage(req schemas.BifrostRequest) *ChannelMe
 }
 
 // drainQueueWithErrors drains all buffered messages from pq and sends each a
-// "provider is shutting down" error. It must be called after all workers for
-// the queue have exited (i.e. after wg.Wait()) to cover the TOCTOU window:
-// a producer that passed isClosing() just before signalClosing fired can still
-// win the `case pq.queue <- msg` branch in tryRequest, landing a message in
-// the queue after the last worker's drain loop already exited via `default:`.
-// Without this sweep, those callers block forever on <-msg.Response / <-msg.Err.
-//
-// Residual TOCTOU window (known limitation): this sweep runs exactly once via
-// a non-blocking `select { default: }`. A producer that deposits a message
-// after the sweep's `default:` branch exits has no worker and no sweep to drain
-// it — the caller will block until its own context is cancelled. Fully closing
-// this window requires a sender-side reference count (so the last producer can
-// signal "queue is fully idle"), which is intentionally not implemented because
-// it would add per-send atomic overhead on the hot path.
+// "provider is shutting down" error. Workers run it when the queue closes, the
+// old-worker cleanup runs it after they exit, and a producer runs it when its
+// send landed on a closing queue (wake reports closing): that last call covers a
+// send that lands after both other sweeps, which no worker would ever take.
 func (bifrost *Bifrost) drainQueueWithErrors(pq *ProviderQueue) {
 	for {
 		select {
