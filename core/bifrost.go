@@ -212,7 +212,7 @@ type Bifrost struct {
 type ProviderQueue struct {
 	queue      chan *ChannelMessage // the actual request queue channel — never closed, see above
 	done       chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
-	closing    uint32               // atomic: 0 = open, 1 = closing
+	closing    uint32               // 0 = open, 1 = closing; set under mu so no worker starts after it, read lock-free elsewhere
 	signalOnce sync.Once
 
 	// On-demand workers (providerworkers.go). mu orders worker starts and idle
@@ -6901,9 +6901,11 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() && pq.saturated() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
+		if bifrost.dropExcessRequests.Load() {
+			if bifrostErr := bifrost.sendOrDrop(ctx, pq, msg); bifrostErr != nil {
+				return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, bifrostErr)
+			}
+			break
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
@@ -7303,9 +7305,11 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() && pq.saturated() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
+		if bifrost.dropExcessRequests.Load() {
+			if bifrostErr := bifrost.sendOrDrop(ctx, pq, msg); bifrostErr != nil {
+				return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, bifrostErr)
+			}
+			break
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {

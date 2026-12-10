@@ -385,6 +385,26 @@ func TestProviderWorkers_DropExcessRequests(t *testing.T) {
 	}
 }
 
+// With DropExcessRequests, a producer that finds the buffer full below
+// Concurrency wakes the queue itself and drops once the pool is full, instead of
+// blocking until a busy worker frees a slot. Here the producer that filled the
+// buffer never woke it, and the worker that wake starts never receives.
+func TestProviderWorkers_SendOrDropNeverBlocksOnFullBuffer(t *testing.T) {
+	b := &Bifrost{logger: NewNoOpLogger()}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{}), maxWorkers: 2, workers: 1}
+	pq.startWorker = func() {}
+	pq.queue <- &ChannelMessage{}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+	t.Cleanup(ctx.Cancel)
+	err := b.sendOrDrop(ctx, pq, &ChannelMessage{})
+	if err == nil || err.Error == nil || err.Error.Message != newBifrostQueueFullError().Error.Message {
+		t.Fatalf("got %+v, want the queue-full drop", err)
+	}
+	if w, _ := pq.workerCounts(); w != 2 {
+		t.Fatalf("workers %d, want 2: the producer must start the worker before it drops", w)
+	}
+}
+
 // UpdateProvider under load: requests sent across repeated updates are served by
 // on-demand workers of whichever queue they land on, and old workers exit. A
 // producer still holding the old queue can lose the race to its done channel and
