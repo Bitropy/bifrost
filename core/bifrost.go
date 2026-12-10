@@ -4579,8 +4579,8 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 //
 // Concurrency safety — update handoff:
 // UpdateProvider holds a per-provider write lock only while publishing the new
-// provider instance, queue, and workers. It starts the new workers before the
-// old queue is signalled closed, then releases the lock before old workers are
+// provider instance, queue, and workers. It configures the new queue's workers
+// before the old queue is signalled closed, then releases the lock before old workers are
 // waited on. This avoids high-load updates blocking new requests behind the
 // provider read lock while slow in-flight old-worker requests finish.
 func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error {
@@ -4679,9 +4679,9 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		// Retrying as swapping did not work (likely due to concurrent modification)
 	}
 
-	// Step 4: Publish the new queue/wait group and start new workers before old
-	// workers are stopped. This avoids the update-induced no-worker window while
-	// still preventing new producers from seeing partial state until unlock.
+	// Step 4: Publish the new queue/wait group and configure its workers before old
+	// workers are stopped. Workers start as requests arrive; a request queued
+	// before the configuration gets a worker when it is applied.
 	bifrost.requestQueues.Store(providerKey, newPq)
 	bifrost.waitGroups.Store(providerKey, newWaitGroup)
 	bifrost.logger.Debug("stored new queue for provider %s, new producers will use it", providerKey)
@@ -4694,8 +4694,8 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 
 	// Step 5: Transfer buffered requests from the old queue to the new queue BEFORE
 	// signalling workers to stop. Old workers are still running and may consume some
-	// items concurrently — that is fine, they process them normally. Since new
-	// workers are already running, successful transfers can be processed immediately.
+	// items concurrently — that is fine, they process them normally. Each transfer
+	// wakes the new queue, which starts a worker for it.
 	transferredCount := 0
 	cancelledCount := 0
 	for {
@@ -5556,7 +5556,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 }
 
 // prepareProvider sets up a provider with its configuration, keys, and worker channels.
-// It initializes the request queue and starts worker goroutines for processing requests.
+// It initializes the request queue and configures its workers, which start on demand
+// (or up front for an unbuffered queue).
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
 	// Create ProviderQueue with lifecycle management
@@ -6913,9 +6914,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
-	if pq.wake() {
-		bifrost.drainQueueWithErrors(pq)
-	}
+	bifrost.wakeQueue(pq)
 
 	var result *schemas.BifrostResponse
 	var resp *schemas.BifrostResponse
@@ -7317,9 +7316,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
-	if pq.wake() {
-		bifrost.drainQueueWithErrors(pq)
-	}
+	bifrost.wakeQueue(pq)
 
 	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		bifrost.releaseChannelMessage(msg)
