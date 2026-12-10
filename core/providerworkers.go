@@ -25,23 +25,32 @@ func (bifrost *Bifrost) startProviderWorkers(provider schemas.Provider, config *
 		}
 		return
 	}
-	pq.maxWorkers = config.ConcurrencyAndBufferSize.Concurrency
-	pq.idleTimeout = providerWorkerIdleTimeout
-	pq.startWorker = func() {
+	pq.configureWorkers(config.ConcurrencyAndBufferSize.Concurrency, providerWorkerIdleTimeout, func() {
 		wg.Add(1)
 		go bifrost.requestWorker(provider, config, pq, wg)
-	}
+	})
+}
+
+// configureWorkers turns on on-demand workers for pq. pq is already published, so
+// a producer may have queued a request whose wake found no configuration: start
+// workers for it here.
+func (pq *ProviderQueue) configureWorkers(maxWorkers int, idleTimeout time.Duration, startWorker func()) {
+	pq.mu.Lock()
+	defer pq.mu.Unlock()
+	pq.maxWorkers = maxWorkers
+	pq.idleTimeout = idleTimeout
+	pq.startWorker = startWorker
+	pq.startWorkersLocked()
 }
 
 // wake starts workers until every queued request has an idle worker or the
 // queue runs Concurrency workers. Whoever puts a request on the queue calls it
 // after the send.
 func (pq *ProviderQueue) wake() {
-	if pq.maxWorkers == 0 {
-		return
-	}
 	pq.mu.Lock()
-	pq.startWorkersLocked()
+	if pq.maxWorkers > 0 {
+		pq.startWorkersLocked()
+	}
 	pq.mu.Unlock()
 }
 
@@ -95,10 +104,7 @@ func (pq *ProviderQueue) retireIdleWorker() bool {
 // workers. DropExcessRequests drops a request only then: while it is below the
 // maximum, idle workers have been started for every queued request.
 func (pq *ProviderQueue) saturated() bool {
-	if pq.maxWorkers == 0 {
-		return true
-	}
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
-	return pq.workers >= pq.maxWorkers
+	return pq.maxWorkers == 0 || pq.workers >= pq.maxWorkers
 }

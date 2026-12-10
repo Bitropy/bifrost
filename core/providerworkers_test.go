@@ -237,6 +237,20 @@ func TestProviderWorkers_NoLostWakeup(t *testing.T) {
 	}
 }
 
+// UpdateProvider and prepareProvider publish a queue before configuring its
+// workers, so a rerouted producer can enqueue and wake first. Configuring must
+// start a worker for that request.
+func TestProviderWorkers_RequestQueuedBeforeConfigure(t *testing.T) {
+	starts := 0
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 4), done: make(chan struct{})}
+	pq.queue <- &ChannelMessage{}
+	pq.wake()
+	pq.configureWorkers(4, time.Second, func() { starts++ })
+	if w, i := pq.workerCounts(); starts != 1 || w != 1 || i != 1 {
+		t.Fatalf("started %d, workers %d, idle %d; want 1 worker for the queued request", starts, w, i)
+	}
+}
+
 // No worker starts once the queue is closing, so no WaitGroup.Add can follow the
 // Wait that RemoveProvider, UpdateProvider and Shutdown run after signalClosing.
 func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
