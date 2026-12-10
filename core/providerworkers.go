@@ -45,13 +45,16 @@ func (pq *ProviderQueue) configureWorkers(maxWorkers int, idleTimeout time.Durat
 
 // wake starts workers until every queued request has an idle worker or the
 // queue runs Concurrency workers. Whoever puts a request on the queue calls it
-// after the send.
-func (pq *ProviderQueue) wake() {
+// after the send. It reports whether the queue is closing: the send may then have
+// landed after the closing drain, with no worker left to take it, so the caller
+// drains the queue itself.
+func (pq *ProviderQueue) wake() (closing bool) {
 	pq.mu.Lock()
+	defer pq.mu.Unlock()
 	if pq.maxWorkers > 0 {
 		pq.startWorkersLocked()
 	}
-	pq.mu.Unlock()
+	return pq.isClosing()
 }
 
 // startWorkersLocked never starts a worker once the queue is closing, so a

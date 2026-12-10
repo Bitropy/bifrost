@@ -259,7 +259,9 @@ func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
 	pq.startWorker = func() { starts++ }
 	pq.signalClosing()
 	pq.queue <- &ChannelMessage{}
-	pq.wake()
+	if !pq.wake() {
+		t.Fatal("wake on a closing queue must report closing, so the producer drains its own request")
+	}
 	if starts != 0 {
 		t.Fatalf("started %d workers on a closing queue", starts)
 	}
