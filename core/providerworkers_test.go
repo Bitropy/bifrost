@@ -251,6 +251,21 @@ func TestProviderWorkers_RequestQueuedBeforeConfigure(t *testing.T) {
 	}
 }
 
+// The queue is built before a provider constructor may raise BufferSize in the
+// config. An unbuffered queue must get the eager pool whatever the config says,
+// or no send on it could ever complete.
+func TestProviderWorkers_UnbufferedQueueKeepsEagerPool(t *testing.T) {
+	b := &Bifrost{}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage), done: make(chan struct{})}
+	config := &schemas.ProviderConfig{ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 2, BufferSize: 5000}}
+	var wg sync.WaitGroup
+	b.startProviderWorkers(nil, config, pq, &wg)
+	t.Cleanup(func() { pq.signalClosing(); wg.Wait() })
+	if pq.maxWorkers != 0 {
+		t.Fatalf("on-demand workers on an unbuffered queue (maxWorkers %d): a send would block forever", pq.maxWorkers)
+	}
+}
+
 // No worker starts once the queue is closing, so no WaitGroup.Add can follow the
 // Wait that RemoveProvider, UpdateProvider and Shutdown run after signalClosing.
 func TestProviderWorkers_NoStartAfterClosing(t *testing.T) {
