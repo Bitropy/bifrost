@@ -337,7 +337,7 @@ type BifrostVideoDownloadStreamRequest struct {
 // core reads or buffers Body; it flows from the provider socket to the caller, bounded by the
 // caller's context, and is released when Body is Closed.
 type BifrostVideoDownloadStreamResponse struct {
-	VideoID     string `json:"video_id"`
+	VideoID     string        `json:"video_id"`
 	Body        io.ReadCloser `json:"-"`                      // Artifact stream; the caller must Close it
 	ContentType string        `json:"content_type,omitempty"` // MIME type (e.g., "video/mp4", "image/png" for thumbnails)
 

@@ -12188,8 +12188,7 @@ func TestRequestWorkerStampsProviderProcessingRegion(t *testing.T) {
 			client.requestQueues.Store(schemas.OpenAI, pq)
 			t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go client.requestWorker(&regionalProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), region: tc.region}, cfg, pq, &wg)
+			startOneWorker(client, &regionalProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), region: tc.region}, cfg, pq, &wg)
 
 			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 			defer ctx.Cancel()
@@ -12281,9 +12280,8 @@ func TestStreamEstimatedUsageCarriesProcessingRegion(t *testing.T) {
 	client.requestQueues.Store(schemas.OpenAI, pq)
 	t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
 	var wg sync.WaitGroup
-	wg.Add(1)
 	upstream := &regionalProvider{Provider: &idleTimeoutStreamProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger())}, region: schemas.ProcessingRegionUS}
-	go client.requestWorker(upstream, cfg, pq, &wg)
+	startOneWorker(client, upstream, cfg, pq, &wg)
 
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 	defer ctx.Cancel()

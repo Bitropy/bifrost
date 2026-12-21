@@ -655,17 +655,17 @@ func startAbandonedTimingWorker(t testing.TB, tracer schemas.Tracer, stream chan
 	queue := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
 	client.requestQueues.Store(schemas.Anthropic, queue)
 	var workers sync.WaitGroup
-	workers.Add(1)
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		client.requestWorker(provider, cfg, queue, &workers)
-	}()
+	startOneWorker(client, provider, cfg, queue, &workers)
 	release := sync.OnceFunc(func() { close(provider.release) })
-	stopWorker := func() <-chan struct{} {
+	stopWorker := sync.OnceValue(func() <-chan struct{} {
 		queue.signalClosing()
+		stopped := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(stopped)
+		}()
 		return stopped
-	}
+	})
 	t.Cleanup(func() {
 		release()
 		<-stopWorker()
