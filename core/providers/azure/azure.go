@@ -2824,10 +2824,10 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	return batchResultsResp, nil
 }
 
-// CountTokens uses Azure's Anthropic endpoint for Claude deployments.
+// CountTokens is not supported by the Azure provider. Claude count_tokens stays off until it
+// resolves the endpoint on a key-less call too: resolveAzureEndpoint reads the key only, so a
+// SkipKeySelection call failed status-less.
 func (provider *AzureProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
-	// Unsupported until Claude count_tokens resolves the endpoint on a key-less call too:
-	// resolveAzureEndpoint reads the key only, so a SkipKeySelection call failed status-less.
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 }
 

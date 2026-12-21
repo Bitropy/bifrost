@@ -1647,8 +1647,7 @@ func ConvertBifrostResponsesUsageToGeminiUsageMetadata(usage *schemas.ResponsesR
 }
 
 // toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts. One outside
-// that range is left out (nil) rather than wrapped into a different seed; the converter's
-// caller records the drop as AdaptationSampling (reportGeminiSeedDropped).
+// that range is left out (nil) rather than wrapped into a different seed.
 func toGeminiSeed(seed int) *int32 {
 	if seed < math.MinInt32 || seed > math.MaxInt32 {
 		return nil
@@ -1656,10 +1655,10 @@ func toGeminiSeed(seed int) *int32 {
 	return schemas.Ptr(int32(seed))
 }
 
-// reportGeminiSeedDropped records AdaptationSampling when seed was sent but cannot reach
-// generationConfig.seed (outside int32).
-func reportGeminiSeedDropped(ctx *schemas.BifrostContext, seed *int) {
-	if seed != nil && toGeminiSeed(*seed) == nil {
+// reportGeminiSeedDropped records AdaptationSampling when the caller sent a seed the
+// converted generationConfig does not carry, read from the converter's own result.
+func reportGeminiSeedDropped(ctx *schemas.BifrostContext, sent bool, config GenerationConfig) {
+	if sent && config.Seed == nil {
 		schemas.AddAdaptation(ctx, schemas.AdaptationSampling)
 	}
 }
