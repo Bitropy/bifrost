@@ -30,7 +30,7 @@ Azure is a cloud provider offering access to OpenAI and Anthropic models through
 | Image Edit       | ✅            | ✅        | `/openai/v1/images/edits`       |
 | Video Generation | ✅            | -         | `/openai/v1/videos`             |
 | Context Compaction | ✅          | -         | `/openai/v1/responses/compact`  |
-| Count Tokens     | ✅            | -         | `/anthropic/v1/messages/count_tokens` (Claude only) |
+| Count Tokens     | ❌            | ❌        | -                               |
 | Decisions        | ✅            | -         | `/openai/v1/decisions` (`gpt-6-luna`), `/providers/microsoft/v1/systemone` (`Microsoft-Decision-1`) |
 | GPT Live         | -             | ✅        | `/openai/v1/live/sessions`      |
 | Image Variation  | ❌            | ❌        | -                               |
@@ -1079,15 +1079,9 @@ Bifrost routes the request to `{endpoint}/openai/v1/responses/compact` using the
 
 ## Count Tokens
 
-Azure supports standalone input token counting in Bifrost for **Claude deployments only**.
-Use `POST /v1/responses/input_tokens`, `POST /openai/v1/responses/input_tokens`, or
-`POST /anthropic/v1/messages/count_tokens`. Bifrost applies deployment mapping and authentication
-and sends the request to `{endpoint}/anthropic/v1/messages/count_tokens`.
-
-For other Azure models, Bifrost returns HTTP 400 without contacting Azure. The native and OpenAI
-routes return `unsupported_operation`. The Anthropic route reports `invalid_request_error`.
-For GPT deployments, use the `usage` field in a Responses or Chat Completions result to see the
-actual input token count after inference.
+Azure does not support standalone input token counting; Bifrost returns an `unsupported_operation`
+error without contacting Azure. Use the `usage` field in a Responses or Chat Completions
+result to see the actual input token count after inference.
 
 ---
 

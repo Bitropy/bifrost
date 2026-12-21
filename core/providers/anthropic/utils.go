@@ -188,11 +188,11 @@ func routeStructuredOutput(provider schemas.ModelProvider, caps schemas.ModelCap
 		}
 		return structuredOutputNative
 	}
-	if optedIn {
-		return structuredOutputNative
+	if citations { // Anthropic rejects output_config.format beside citations; the opt-in does not change that
+		return structuredOutputStandIn
 	}
-	if provider == schemas.Vertex && unforceable && !citations &&
-		caps.SupportsNativeStructuredOutput(IsClaude45Plus(caps.Model())) {
+	if optedIn || (provider == schemas.Vertex && unforceable &&
+		caps.SupportsNativeStructuredOutput(IsClaude45Plus(caps.Model()))) {
 		return structuredOutputNative
 	}
 	return structuredOutputStandIn

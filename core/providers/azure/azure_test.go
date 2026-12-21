@@ -1015,10 +1015,8 @@ func TestAzureOnYourDataKeepsCitationContext(t *testing.T) {
 }
 
 // TestAzureCountTokensUnsupported pins that Azure answers count_tokens as an
-// unsupported operation (501) for every model, keyed or key-less, without an
-// upstream call. Upstream's Claude count_tokens resolves the endpoint from the
-// key only, so a key-less call (SkipKeySelection) failed as a status-less
-// "endpoint not set"; the route stays unsupported until it is served properly.
+// unsupported operation for every model, keyed or key-less, without an
+// upstream call.
 func TestAzureCountTokensUnsupported(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected upstream request to %s", r.URL.Path)

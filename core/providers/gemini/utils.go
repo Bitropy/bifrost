@@ -1657,8 +1657,8 @@ func toGeminiSeed(seed int) *int32 {
 
 // reportGeminiSeedDropped records AdaptationSampling when the caller sent a seed the
 // converted generationConfig does not carry, read from the converter's own result.
-func reportGeminiSeedDropped(ctx *schemas.BifrostContext, sent bool, config GenerationConfig) {
-	if sent && config.Seed == nil {
+func reportGeminiSeedDropped(ctx *schemas.BifrostContext, sent bool, converted *int32) {
+	if sent && converted == nil {
 		schemas.AddAdaptation(ctx, schemas.AdaptationSampling)
 	}
 }

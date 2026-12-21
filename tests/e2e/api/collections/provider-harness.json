@@ -379923,7 +379923,7 @@
     },
     {
       "name": "451. Gemini chat completions seed reaches generationConfig (gemini seed) (PR #9275)",
-      "description": "A seed on a /v1/chat/completions request to Gemini was dropped by the converter, so output was never reproducible. The first two cases read the outgoing request through x-bf-send-back-raw-request and pin generationConfig.seed, including seed 0 (a falsy value that must not be omitted). The third pins that a seed outside the int32 range Gemini accepts is a 400 from the gateway, not a 5xx. The last one pins the same 400 for an extra_params seed on /v1/responses, which used to wrap around.",
+      "description": "A seed on a /v1/chat/completions request to Gemini was dropped by the converter, so output was never reproducible. The first two cases read the outgoing request through x-bf-send-back-raw-request and pin generationConfig.seed, including seed 0 (a falsy value that must not be omitted). The third pins that a seed outside the int32 range Gemini accepts is left out of the request, which is served; the last one pins the same on /v1/responses, where it used to be a 400.",
       "item": [
         {
           "name": "451.1 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed reaches generationConfig.seed (gemini seed)",
@@ -380028,7 +380028,7 @@
           ]
         },
         {
-          "name": "451.3 [COMPAT-SKIP] [EXPECT-400] gemini/gemini-2.5-flash chat seed above int32 is a client error (gemini seed)",
+          "name": "451.3 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed above int32 is left out (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -380063,10 +380063,18 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
-                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
-                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
-                  "});"
+                  "pm.test('451.3 seed outside int32 is left out, the request is served', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text().slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('451.3 raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  pm.test('451.3 no seed on the Gemini wire', function () {",
+                  "    pm.expect((rr.generationConfig || {}).seed, JSON.stringify(rr).slice(0, 600)).to.be.undefined;",
+                  "  });",
+                  "}"
                 ]
               }
             }
@@ -380124,7 +380132,7 @@
           ]
         },
         {
-          "name": "451.5 [EXPECT-400] gemini/gemini-2.5-flash responses seed above int32 is a client error (gemini seed)",
+          "name": "451.5 gemini/gemini-2.5-flash responses seed above int32 is left out (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -380158,10 +380166,18 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
-                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
-                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
-                  "});"
+                  "pm.test('451.5 seed outside int32 is left out, the request is served', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text().slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('451.5 raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  pm.test('451.5 no seed on the Gemini wire', function () {",
+                  "    pm.expect((rr.generationConfig || {}).seed, JSON.stringify(rr).slice(0, 600)).to.be.undefined;",
+                  "  });",
+                  "}"
                 ]
               }
             }
@@ -389245,8 +389261,8 @@
       ]
     },
     {
-      "name": "468. Azure count tokens for Claude deployments (azure count tokens)",
-      "description": "Azure supports token counting for Claude deployments only. All three routes must return positive counts for Claude and reject GPT with HTTP 400 in the requested API format.",
+      "name": "468. Azure count tokens are unsupported (azure count tokens)",
+      "description": "Azure does not support token counting. All three routes reject Claude and GPT deployments with HTTP 400 in the requested API format, without contacting Azure.",
       "item": [
         {
           "name": "468.1 azure/gpt-4o-mini /v1/responses/input_tokens rejects GPT [EXPECT-400] (azure count tokens)",
@@ -389334,7 +389350,7 @@
           ]
         },
         {
-          "name": "468.3 azure/claude-haiku-4-5 /v1/responses/input_tokens reaches /anthropic/v1/messages/count_tokens (azure count tokens)",
+          "name": "468.3 azure/claude-haiku-4-5 /v1/responses/input_tokens rejects Claude [EXPECT-400] (azure count tokens)",
           "request": {
             "method": "POST",
             "header": [
@@ -389365,14 +389381,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('468.3 exact success status', function () {",
-                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
-                  "});",
-                  "if (pm.response.code !== 200) { return; }",
-                  "pm.test('468.3 returns a positive input token count', function () {",
+                  "pm.test('468.3 rejects Azure Claude token counting as unsupported', function () {",
                   "  var j = pm.response.json() || {};",
-                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  pm.expect(j.error && j.error.code, pm.response.text()).to.equal('unsupported_operation');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
                   "});"
                 ]
               }
@@ -389380,7 +389392,7 @@
           ]
         },
         {
-          "name": "468.4 azure/claude-haiku-4-5 /anthropic/v1/messages/count_tokens native route (azure count tokens)",
+          "name": "468.4 azure/claude-haiku-4-5 /anthropic/v1/messages/count_tokens rejects Claude [EXPECT-400] (azure count tokens)",
           "request": {
             "method": "POST",
             "header": [
@@ -389412,14 +389424,11 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('468.4 exact success status', function () {",
-                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
-                  "});",
-                  "if (pm.response.code !== 200) { return; }",
-                  "pm.test('468.4 returns a positive input token count', function () {",
+                  "pm.test('468.4 Anthropic reports unsupported Azure Claude counting', function () {",
                   "  var j = pm.response.json() || {};",
-                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  pm.expect(j.error && j.error.type, pm.response.text()).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error.message).to.include('count_tokens is not supported');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
                   "});"
                 ]
               }
@@ -389427,7 +389436,7 @@
           ]
         },
         {
-          "name": "468.5 azure/claude-haiku-4-5 /openai/v1/responses/input_tokens drop-in route (azure count tokens)",
+          "name": "468.5 azure/claude-haiku-4-5 /openai/v1/responses/input_tokens rejects Claude [EXPECT-400] (azure count tokens)",
           "request": {
             "method": "POST",
             "header": [
@@ -389459,14 +389468,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('468.5 exact success status', function () {",
-                  "  // Red before the change: Azure CountTokens returned an unsupported-operation error.",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
-                  "});",
-                  "if (pm.response.code !== 200) { return; }",
-                  "pm.test('468.5 returns a positive input token count', function () {",
+                  "pm.test('468.5 rejects Azure Claude token counting as unsupported', function () {",
                   "  var j = pm.response.json() || {};",
-                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  pm.expect(j.error && j.error.code, pm.response.text()).to.equal('unsupported_operation');",
+                  "  pm.expect(j).not.to.have.property('input_tokens');",
                   "});"
                 ]
               }

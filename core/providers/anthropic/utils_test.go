@@ -7128,7 +7128,7 @@ func TestBuild_UnsignedThinkingReplayIsReasoningAdaptation(t *testing.T) {
 // v1.21.0's useNativeStructuredOutput) it is the pinned fork's: native where the provider takes
 // the format (none beside citations); on Vertex Claude 4.5+ native only where the stand-in
 // cannot be forced and there are no citations; the stand-in elsewhere. With the opt-in, a
-// synthetic-output host goes native.
+// synthetic-output host goes native, except beside citations, where it keeps the stand-in.
 func TestRouteStructuredOutput_OptIn(t *testing.T) {
 	t.Parallel()
 	const (
@@ -7151,7 +7151,7 @@ func TestRouteStructuredOutput_OptIn(t *testing.T) {
 		{schemas.Vertex, "claude-sonnet-4-5", false, true, true, standIn},
 		{schemas.Vertex, "claude-3-7-sonnet", false, true, false, standIn},
 		{schemas.Vertex, "claude-sonnet-4-5", true, false, false, native},
-		{schemas.Vertex, "claude-sonnet-4-5", true, false, true, native},
+		{schemas.Vertex, "claude-sonnet-4-5", true, false, true, standIn},
 		{schemas.Azure, "claude-sonnet-4-5", false, true, false, standIn},
 		{schemas.Azure, "claude-sonnet-4-5", true, false, false, native},
 		{schemas.BedrockMantle, "claude-sonnet-4-5", false, true, false, standIn},
