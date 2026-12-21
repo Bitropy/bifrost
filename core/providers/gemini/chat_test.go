@@ -1,6 +1,7 @@
 package gemini_test
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"strings"
@@ -8,7 +9,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/internal/wirecapture"
 	"github.com/maximhq/bifrost/core/providers/gemini"
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -663,12 +663,20 @@ func TestToGeminiChatCompletionRequest_OmitsSeedWhenUnset(t *testing.T) {
 	assert.Nil(t, geminiReq.GenerationConfig.Seed)
 }
 
+// A seed outside Gemini's int32 is left out, never wrapped, and the drop is recorded
+// as AdaptationSampling; an in-range seed records nothing.
 func TestToGeminiChatCompletionRequest_OmitsSeedOutsideInt32(t *testing.T) {
 	for _, seed := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
-		geminiReq, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(seed)))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		geminiReq, err := gemini.ToGeminiChatCompletionRequest(ctx, chatRequestWithSeed(schemas.Ptr(seed)))
 		require.NoError(t, err, "seed %d", seed)
 		assert.Nil(t, geminiReq.GenerationConfig.Seed, "seed %d", seed)
+		assert.True(t, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "seed %d drop recorded", seed)
 	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := gemini.ToGeminiChatCompletionRequest(ctx, chatRequestWithSeed(schemas.Ptr(42)))
+	require.NoError(t, err)
+	assert.False(t, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "an in-range seed is sent")
 }
 
 func BenchmarkToGeminiChatCompletionRequest_Seed(b *testing.B) {
@@ -703,13 +711,20 @@ func TestToGeminiResponsesRequest_ForwardsSeed(t *testing.T) {
 	}
 }
 
-func TestToGeminiResponsesRequest_RejectsSeedOutsideInt32(t *testing.T) {
+// /v1/responses treats an out-of-int32 seed as chat does: left out, never wrapped, and
+// recorded as AdaptationSampling.
+func TestToGeminiResponsesRequest_OmitsSeedOutsideInt32(t *testing.T) {
 	for _, seed := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
-		_, err := gemini.ToGeminiResponsesRequest(nil, responsesRequestWithSeed(seed))
-		require.Error(t, err, "seed %d", seed)
-		assert.Contains(t, err.Error(), "seed must be between")
-		assert.True(t, providerUtils.IsInvalidRequestError(err), "seed %d must be a caller error, not an internal one", seed)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		geminiReq, err := gemini.ToGeminiResponsesRequest(ctx, responsesRequestWithSeed(seed))
+		require.NoError(t, err, "seed %d", seed)
+		assert.Nil(t, geminiReq.GenerationConfig.Seed, "seed %d", seed)
+		assert.True(t, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "seed %d drop recorded", seed)
 	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := gemini.ToGeminiResponsesRequest(ctx, responsesRequestWithSeed(float64(42)))
+	require.NoError(t, err)
+	assert.False(t, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "an in-range seed is sent")
 }
 
 // Gemini 2.x sees no parameters in a root oneOf, and Gemini 3 reads one only in AUTO mode

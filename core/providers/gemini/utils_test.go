@@ -128,6 +128,10 @@ func TestMalformedOutputError(t *testing.T) {
 		require.NotNil(t, err.Type)
 		assert.Equal(t, "malformed_response", *err.Type)
 		assert.Contains(t, err.Error.Message, "MALFORMED_RESPONSE")
+		// Gemini bills the malformed turn: the failed attempt carries its usage.
+		require.NotNil(t, err.ExtraFields.BilledUsage)
+		assert.Equal(t, 30, err.ExtraFields.BilledUsage.PromptTokens)
+		assert.Equal(t, 111, err.ExtraFields.BilledUsage.TotalTokens)
 	})
 
 	t.Run("MalformedFunctionCallIncludesFinishMessage", func(t *testing.T) {
@@ -142,6 +146,7 @@ func TestMalformedOutputError(t *testing.T) {
 		require.NotNil(t, err)
 		assert.Equal(t, "malformed_function_call", *err.Type)
 		assert.Contains(t, err.Error.Message, "get_weather(")
+		assert.Nil(t, err.ExtraFields.BilledUsage, "no usage reported, none billed")
 	})
 
 	t.Run("OtherFinishReasonsPassThrough", func(t *testing.T) {

@@ -1150,7 +1150,12 @@ func (response *GenerateContentResponse) MalformedOutputError() *schemas.Bifrost
 	if finishMessage := response.Candidates[0].FinishMessage; finishMessage != "" {
 		message += ": " + finishMessage
 	}
-	return providerUtils.NewProviderAPIError(message, nil, fasthttp.StatusBadGateway, schemas.Ptr(strings.ToLower(string(reason))), nil)
+	bifrostErr := providerUtils.NewProviderAPIError(message, nil, fasthttp.StatusBadGateway, schemas.Ptr(strings.ToLower(string(reason))), nil)
+	// Gemini bills the malformed turn, so the failed attempt carries what it reported.
+	if response.UsageMetadata != nil {
+		bifrostErr.ExtraFields.BilledUsage = ConvertGeminiUsageMetadataToChatUsage(response.UsageMetadata)
+	}
+	return bifrostErr
 }
 
 // geminiResponsesStatus derives the Responses status and incomplete_details from a
@@ -1641,13 +1646,21 @@ func ConvertBifrostResponsesUsageToGeminiUsageMetadata(usage *schemas.ResponsesR
 	return metadata
 }
 
-// toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts, refusing
-// out-of-range values as a caller error instead of letting them wrap around.
-func toGeminiSeed(seed int) (*int32, error) {
+// toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts. One outside
+// that range is left out (nil) rather than wrapped into a different seed.
+func toGeminiSeed(seed int) *int32 {
 	if seed < math.MinInt32 || seed > math.MaxInt32 {
-		return nil, providerUtils.InvalidRequestErrorf("seed must be between %d and %d for Gemini generationConfig.seed, got %d", math.MinInt32, math.MaxInt32, seed)
+		return nil
 	}
-	return schemas.Ptr(int32(seed)), nil
+	return schemas.Ptr(int32(seed))
+}
+
+// reportGeminiSeedDropped records AdaptationSampling when the caller sent a seed the
+// converted generationConfig does not carry, read from the converter's own result.
+func reportGeminiSeedDropped(ctx *schemas.BifrostContext, sent bool, config GenerationConfig) {
+	if sent && config.Seed == nil {
+		schemas.AddAdaptation(ctx, schemas.AdaptationSampling)
+	}
 }
 
 // convertParamsToGenerationConfig converts Bifrost parameters to Gemini GenerationConfig
@@ -1673,10 +1686,8 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
 	}
-	// Gemini's seed is an int32; on chat one outside that range is left out rather
-	// than wrapped into a different seed.
-	if params.Seed != nil && *params.Seed >= math.MinInt32 && *params.Seed <= math.MaxInt32 {
-		config.Seed = schemas.Ptr(int32(*params.Seed))
+	if params.Seed != nil {
+		config.Seed = toGeminiSeed(*params.Seed)
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)

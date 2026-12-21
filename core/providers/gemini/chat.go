@@ -44,6 +44,7 @@ func ToGeminiChatCompletionRequestWithImageURLSchemes(ctx *schemas.BifrostContex
 		if err != nil {
 			return nil, err
 		}
+		reportGeminiSeedDropped(ctx, bifrostReq.Params.Seed != nil, geminiReq.GenerationConfig)
 		// Handle tool-related parameters
 		if len(bifrostReq.Params.Tools) > 0 {
 			// Gemini 2.x sees no parameters in a root oneOf/anyOf/allOf, and Gemini 3 reads one

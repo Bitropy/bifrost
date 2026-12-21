@@ -7123,3 +7123,43 @@ func TestBuild_UnsignedThinkingReplayIsReasoningAdaptation(t *testing.T) {
 		assert.Equal(t, schemas.AdaptationReasoning, schemas.AdaptationsFromContext(ctx))
 	})
 }
+
+// TestRouteStructuredOutput_OptIn pins the route by table. Without the key opt-in (core
+// v1.21.0's useNativeStructuredOutput) it is the pinned fork's: native where the provider takes
+// the format (none beside citations); on Vertex Claude 4.5+ native only where the stand-in
+// cannot be forced and there are no citations; the stand-in elsewhere. With the opt-in, a
+// synthetic-output host goes native.
+func TestRouteStructuredOutput_OptIn(t *testing.T) {
+	t.Parallel()
+	const (
+		native  = structuredOutputNative
+		standIn = structuredOutputStandIn
+		none    = structuredOutputNone
+	)
+	for _, tc := range []struct {
+		provider                       schemas.ModelProvider
+		model                          string
+		optedIn, unforceable, citation bool
+		want                           structuredOutputRoute
+	}{
+		{schemas.Anthropic, "claude-sonnet-4-5", false, false, false, native},
+		{schemas.Anthropic, "claude-sonnet-4-5", false, true, false, native},
+		{schemas.Anthropic, "claude-sonnet-4-5", false, false, true, none},
+		{schemas.Anthropic, "claude-sonnet-4-5", true, false, true, none},
+		{schemas.Vertex, "claude-sonnet-4-5", false, false, false, standIn},
+		{schemas.Vertex, "claude-sonnet-4-5", false, true, false, native},
+		{schemas.Vertex, "claude-sonnet-4-5", false, true, true, standIn},
+		{schemas.Vertex, "claude-3-7-sonnet", false, true, false, standIn},
+		{schemas.Vertex, "claude-sonnet-4-5", true, false, false, native},
+		{schemas.Vertex, "claude-sonnet-4-5", true, false, true, native},
+		{schemas.Azure, "claude-sonnet-4-5", false, true, false, standIn},
+		{schemas.Azure, "claude-sonnet-4-5", true, false, false, native},
+		{schemas.BedrockMantle, "claude-sonnet-4-5", false, true, false, standIn},
+		{schemas.BedrockMantle, "claude-sonnet-4-5", true, false, false, native},
+	} {
+		caps := schemas.ResolveModelCaps(tc.provider, tc.model)
+		if got := routeStructuredOutput(tc.provider, caps, tc.optedIn, tc.unforceable, tc.citation); got != tc.want {
+			t.Errorf("%s/%s optedIn=%v unforceable=%v citations=%v: route %d, want %d", tc.provider, tc.model, tc.optedIn, tc.unforceable, tc.citation, got, tc.want)
+		}
+	}
+}

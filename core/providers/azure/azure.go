@@ -2824,39 +2824,11 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	return batchResultsResp, nil
 }
 
-// CountTokens uses Azure's Anthropic endpoint for Claude deployments.
-func (provider *AzureProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
-	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
-		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
-	}
-	endpoint := resolveAzureEndpoint(ctx, key)
-	if endpoint == "" {
-		return nil, providerUtils.NewConfigurationError("endpoint not set")
-	}
-
-	authHeader, bifrostErr := provider.getAzureAuthHeaders(ctx, key, true)
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-	authHeader["anthropic-version"] = resolveAnthropicVersion(ctx)
-	return anthropic.HandleAnthropicCountTokensRequest(
-		ctx,
-		provider.client,
-		fmt.Sprintf("%s/anthropic/v1/messages/count_tokens", endpoint),
-		request,
-		anthropic.AnthropicRequestBuildConfig{
-			Provider:                  schemas.Azure,
-			Model:                     request.Model,
-			IsCountTokens:             true,
-			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
-			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
-			ShouldSendBackRawResponse: provider.sendBackRawResponse,
-		},
-		authHeader,
-		provider.networkConfig.ExtraHeaders,
-		nil,
-		provider.logger,
-	)
+// CountTokens is not supported by the Azure provider. Claude count_tokens stays off until it
+// resolves the endpoint on a key-less call too: resolveAzureEndpoint reads the key only, so a
+// SkipKeySelection call failed status-less.
+func (provider *AzureProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 }
 
 // ModelRetrieve is not supported by the Azure provider.
