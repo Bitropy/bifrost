@@ -1079,8 +1079,8 @@ Bifrost routes the request to `{endpoint}/openai/v1/responses/compact` using the
 
 ## Count Tokens
 
-Azure does not support standalone input token counting; Bifrost returns `unsupported_operation`
-(HTTP 501) without contacting Azure. Use the `usage` field in a Responses or Chat Completions
+Azure does not support standalone input token counting; Bifrost returns an `unsupported_operation`
+error without contacting Azure. Use the `usage` field in a Responses or Chat Completions
 result to see the actual input token count after inference.
 
 ---

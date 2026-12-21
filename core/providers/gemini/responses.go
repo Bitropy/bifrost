@@ -177,7 +177,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 			return nil, err
 		}
 		_, seedSent := bifrostReq.Params.ExtraParams["seed"]
-		reportGeminiSeedDropped(ctx, seedSent, geminiReq.GenerationConfig)
+		reportGeminiSeedDropped(ctx, seedSent, geminiReq.GenerationConfig.Seed)
 		geminiReq.ExtraParams = responsesExtraParamsWithoutGenerationConfigKeys(bifrostReq.Params.ExtraParams)
 		includeServerSideToolInvocations := bifrostReq.Params.IncludeServerSideToolInvocations != nil && *bifrostReq.Params.IncludeServerSideToolInvocations
 		// Handle tool-related parameters

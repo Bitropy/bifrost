@@ -1015,7 +1015,7 @@ func TestAzureOnYourDataKeepsCitationContext(t *testing.T) {
 }
 
 // TestAzureCountTokensUnsupported pins that Azure answers count_tokens as an
-// unsupported operation (501) for every model, keyed or key-less, without an
+// unsupported operation for every model, keyed or key-less, without an
 // upstream call.
 func TestAzureCountTokensUnsupported(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
