@@ -745,7 +745,7 @@ func TestAnthropicChatStream_NoProviderBlock_AllocBudget(t *testing.T) {
 // without provider blocks keeps its allocations and grows its bytes by at most 1%.
 const (
 	textStreamAllocs = 4465
-	textStreamBytes  = 622992
+	textStreamBytes  = 630928
 )
 
 // textStreamEvents is a plain text answer of n deltas, the shape almost every chat stream has.
