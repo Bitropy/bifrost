@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sort"
 	"strings"
@@ -135,12 +136,78 @@ func ValidateChatToolsForProvider(tools []schemas.ChatTool, caps schemas.ModelCa
 }
 
 // ProviderRequiresSyntheticStructuredOutput reports whether a provider's Anthropic Messages
-// surface rejects native structured outputs (output_config.format) and must receive the schema as
-// the synthetic bf_so_* tool instead. Single source of truth for the typed converters and for the
-// raw-body passthrough guards, which have to agree: a body the converter would have rewritten must
-// never reach the provider verbatim ("output_config.format: Extra inputs are not permitted").
+// surface takes the schema as the synthetic bf_so_* tool by default rather than as native
+// structured outputs (output_config.format). Bedrock Mantle and Azure do not document the native
+// field. Vertex validates it on Claude 4.5+ but serves it only where the org policy
+// constraints/vertexai.allowedPartnerModelFeatures allows structured_outputs, which it denies by
+// default; see routeStructuredOutput for when Vertex still gets it. Single source of
+// truth for the typed converters and for the raw-body passthrough guards, which have to agree: a
+// body the converter would have rewritten must never reach the provider verbatim.
 func ProviderRequiresSyntheticStructuredOutput(provider schemas.ModelProvider) bool {
 	return provider == schemas.Vertex || provider == schemas.BedrockMantle || provider == schemas.Azure
+}
+
+// structuredOutputRoute is how a request's JSON schema reaches an Anthropic Messages surface.
+type structuredOutputRoute int
+
+const (
+	structuredOutputNative  structuredOutputRoute = iota // output_config.format
+	structuredOutputStandIn                              // the synthetic bf_so_* tool
+	structuredOutputNone                                 // no schema at all
+)
+
+// thinkingActive reports thinking that reaches the wire, which makes a forced stand-in
+// impossible: the typed reasoning, or ExtraParams["thinking"] merged verbatim under the
+// passthrough flag (core does not promote it there, so the typed reasoning reads off).
+func thinkingActive(ctx *schemas.BifrostContext, maxTokens *int, effort *string, extra map[string]interface{}) bool {
+	if maxTokens != nil || (effort != nil && *effort != "none") {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	if passthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !passthrough {
+		return false
+	}
+	thinking, ok := decodeThinkingExtraParam(extra["thinking"])
+	return ok && (thinking.Type == "adaptive" || thinking.Type == "enabled")
+}
+
+// routeStructuredOutput picks the route for a JSON schema. unforceable: the stand-in could not be
+// pinned with tool_choice. citations: an input document has citations enabled, which Anthropic
+// rejects beside output_config.format. optedIn: the key opts a synthetic-output host into the
+// native format (useNativeStructuredOutput).
+//
+// Vertex validates output_config.format on Claude 4.5+, but its org policy denies it by default,
+// so it is sent only where the stand-in cannot be forced: unforced, the model may answer in prose,
+// while a denied native schema at least answers a 400 naming the constraint to allow.
+func routeStructuredOutput(provider schemas.ModelProvider, caps schemas.ModelCaps, optedIn, unforceable, citations bool) structuredOutputRoute {
+	if !ProviderRequiresSyntheticStructuredOutput(provider) {
+		if citations {
+			return structuredOutputNone
+		}
+		return structuredOutputNative
+	}
+	if optedIn {
+		return structuredOutputNative
+	}
+	if provider == schemas.Vertex && unforceable && !citations &&
+		caps.SupportsNativeStructuredOutput(IsClaude45Plus(caps.Model())) {
+		return structuredOutputNative
+	}
+	return structuredOutputStandIn
+}
+
+// setFormatOnOutputConfig writes output_config.format, keeping the fields other blocks wrote
+// there (task_budget, effort).
+func setFormatOnOutputConfig(req *AnthropicMessageRequest, format json.RawMessage) {
+	if format == nil {
+		return
+	}
+	if req.OutputConfig == nil {
+		req.OutputConfig = &AnthropicOutputConfig{}
+	}
+	req.OutputConfig.Format = format
 }
 
 // ValidateResponsesToolsForProvider is the Responses-path mirror of
@@ -176,37 +243,8 @@ func ValidateResponsesToolsForProvider(tools []schemas.ResponsesTool, caps schem
 	}
 
 	for _, tool := range tools {
-		supported := true
-		switch tool.Type {
-		case schemas.ResponsesToolTypeWebSearch, schemas.ResponsesToolTypeWebSearchPreview:
-			supported = hostServesWebSearch(features, caps)
-		case schemas.ResponsesToolTypeWebFetch:
-			supported = caps.SupportsWebFetch(features.WebFetch)
-		case schemas.ResponsesToolTypeCodeInterpreter:
-			supported = hostServesCodeExecution(features, caps)
-		case schemas.ResponsesToolTypeComputerUsePreview:
-			supported = features.ComputerUse
-		case schemas.ResponsesToolTypeComputer:
-			supported = features.ComputerUse &&
-				(ComputerUseGeneration(caps) == ComputerUseGenToolset20260801 || AcceptsComputerToolset(caps))
-		case schemas.ResponsesToolTypeMCP:
-			supported = caps.SupportsMCP(features.MCP)
-		case schemas.ResponsesToolTypeLocalShell:
-			supported = caps.SupportsBashTool(features.Bash)
-		case schemas.ResponsesToolTypeMemory:
-			supported = caps.SupportsMemoryTool(features.Memory)
-		case schemas.ResponsesToolTypeToolSearch:
-			supported = caps.SupportsToolSearch(features.ToolSearch)
-		case schemas.ResponsesToolTypeFileSearch:
-			supported = features.FileSearch
-		case schemas.ResponsesToolTypeImageGeneration:
-			supported = features.ImageGeneration
-		case schemas.ResponsesToolTypeAdvisor:
-			supported = caps.SupportsAdvisorTool(features.AdvisorTool)
-		}
-		// ResponsesToolTypeFunction, ResponsesToolTypeCustom and unknown
-		// (forward-compat) tool types match no case above, so supported stays
-		// true (Go has no implicit fallthrough).
+		// Function, custom and unknown (forward-compat) tool types are kept.
+		supported, _ := responsesToolSupported(tool.Type, features, caps)
 		if supported {
 			keep = append(keep, tool)
 		} else {
@@ -214,6 +252,55 @@ func ValidateResponsesToolsForProvider(tools []schemas.ResponsesTool, caps schem
 		}
 	}
 	return keep, dropped
+}
+
+// responsesServerToolGates is the set of Responses server-tool types the validator gates, each with
+// whether the host and model may be sent it. A type outside the set (function, custom, unknown) is
+// always kept.
+var responsesServerToolGates = map[schemas.ResponsesToolType]func(ProviderFeatureSupport, schemas.ModelCaps) bool{
+	schemas.ResponsesToolTypeWebSearch:        hostServesWebSearch,
+	schemas.ResponsesToolTypeWebSearchPreview: hostServesWebSearch,
+	schemas.ResponsesToolTypeWebFetch: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsWebFetch(f.WebFetch)
+	},
+	schemas.ResponsesToolTypeCodeInterpreter: hostServesCodeExecution,
+	schemas.ResponsesToolTypeComputerUsePreview: func(f ProviderFeatureSupport, _ schemas.ModelCaps) bool {
+		return f.ComputerUse
+	},
+	schemas.ResponsesToolTypeComputer: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return f.ComputerUse && (ComputerUseGeneration(caps) == ComputerUseGenToolset20260801 || AcceptsComputerToolset(caps))
+	},
+	schemas.ResponsesToolTypeMCP: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsMCP(f.MCP)
+	},
+	schemas.ResponsesToolTypeLocalShell: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsBashTool(f.Bash)
+	},
+	schemas.ResponsesToolTypeMemory: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsMemoryTool(f.Memory)
+	},
+	schemas.ResponsesToolTypeToolSearch: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsToolSearch(f.ToolSearch)
+	},
+	schemas.ResponsesToolTypeFileSearch: func(f ProviderFeatureSupport, _ schemas.ModelCaps) bool {
+		return f.FileSearch
+	},
+	schemas.ResponsesToolTypeImageGeneration: func(f ProviderFeatureSupport, _ schemas.ModelCaps) bool {
+		return f.ImageGeneration
+	},
+	schemas.ResponsesToolTypeAdvisor: func(f ProviderFeatureSupport, caps schemas.ModelCaps) bool {
+		return caps.SupportsAdvisorTool(f.AdvisorTool)
+	},
+}
+
+// responsesToolSupported reports whether a Responses tool of type t may be sent to the host and
+// model; known is false for a type outside responsesServerToolGates, which is always kept.
+func responsesToolSupported(t schemas.ResponsesToolType, features ProviderFeatureSupport, caps schemas.ModelCaps) (supported, known bool) {
+	gate, known := responsesServerToolGates[t]
+	if !known {
+		return true, false
+	}
+	return gate(features, caps), true
 }
 
 var (
@@ -254,6 +341,8 @@ var (
 	cacheControlScopeKeyToken = []byte(`"scope"`)
 	// fallbackBlockTypeToken is how the server-side fallback block type value is spelled.
 	fallbackBlockTypeToken = []byte(`"` + string(AnthropicContentBlockTypeFallback) + `"`)
+	// compactionBlockTypeToken is how the compaction block type value is spelled.
+	compactionBlockTypeToken = []byte(`"` + string(AnthropicContentBlockTypeCompaction) + `"`)
 	// toolAdditionTypeToken and toolRemovalTypeToken are the tail of the tool-change block type
 	// values through the closing quote. They skip the leading "tool": a needle starting on '_'
 	// scans ~2.7x faster than one starting on '"', which is on nearly every JSON byte pair.
@@ -268,6 +357,33 @@ var (
 // unicode escape for the underscore is not matched and reaches the provider as sent.
 func mayCarryToolChangeBlocks(jsonBody []byte) bool {
 	return bytes.Contains(jsonBody, toolAdditionTypeToken) || bytes.Contains(jsonBody, toolRemovalTypeToken)
+}
+
+// hasCompactionBlock reports whether a message carries a compaction content block.
+func hasCompactionBlock(messages []AnthropicMessage) bool {
+	for mi := range messages {
+		for bi := range messages[mi].Content.ContentBlocks {
+			if messages[mi].Content.ContentBlocks[bi].Type == AnthropicContentBlockTypeCompaction {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rawHasCompactionBlock is hasCompactionBlock over the raw body.
+func rawHasCompactionBlock(jsonBody []byte) bool {
+	found := false
+	providerUtils.GetJSONField(jsonBody, "messages").ForEach(func(_, msg gjson.Result) bool {
+		if content := msg.Get("content"); content.IsArray() {
+			content.ForEach(func(_, block gjson.Result) bool {
+				found = block.Get("type").String() == string(AnthropicContentBlockTypeCompaction)
+				return !found
+			})
+		}
+		return !found
+	})
+	return found
 }
 
 // mayCarryPerMessageOutputConfig is a conservative byte prefilter for messages[].output_config.
@@ -350,8 +466,10 @@ func hoistedPerMessageEffort(effort, thinkingType string, caps schemas.ModelCaps
 // separately by ValidateToolsForProvider; this helper handles request-level
 // fields (strip silently, since they're additive enhancements).
 //
-// Mutates req in place. Safe to call multiple times.
-func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider schemas.ModelProvider, model string) {
+// Mutates req in place. Safe to call multiple times. Every explicit Anthropic
+// parameter it removes is recorded on ctx (BifrostContextKeyRemovedFeatures), and
+// every generic parameter it changes as an adaptation (BifrostContextKeyAdaptations).
+func stripUnsupportedAnthropicFields(ctx *schemas.BifrostContext, req *AnthropicMessageRequest, provider schemas.ModelProvider, model string) {
 	if req == nil {
 		return
 	}
@@ -361,6 +479,7 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		return
 	}
 	caps := schemas.ResolveModelCaps(provider, model)
+	g := featureGate{provider: provider, features: features, caps: caps}
 
 	// Request-level fields gated by ProviderFeatures flags.
 	if req.Container != nil {
@@ -372,28 +491,33 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		// providers. omitempty already handles this at serialize time for empty
 		// arrays, but we clear it explicitly so hasSkills-based decisions below
 		// and raw-path parity both stay correct.
-		if !caps.SupportsSkills(features.Skills) && req.Container.ContainerObject != nil && req.Container.ContainerObject.Skills != nil {
+		if !g.carries(FeatureContainerSkills) && req.Container.ContainerObject != nil && req.Container.ContainerObject.Skills != nil {
 			req.Container.ContainerObject.Skills = nil
 		}
 		switch {
-		case hasSkills && !caps.SupportsSkills(features.Skills):
+		case hasSkills && !g.carries(FeatureContainerSkills):
 			// Caller wanted non-empty skills but provider doesn't support them.
 			req.Container = nil
-		case !hasSkills && !features.ContainerBasic:
+			addRemoved(ctx, FeatureContainerSkills)
+		case !hasSkills && !g.carries(FeatureContainer):
 			req.Container = nil
+			addRemoved(ctx, FeatureContainer)
 		}
 	}
-	if len(req.MCPServers) > 0 && !caps.SupportsMCP(features.MCP) {
+	if len(req.MCPServers) > 0 && !g.carries(FeatureMCPServers) {
 		req.MCPServers = nil
+		addRemoved(ctx, FeatureMCPServers)
 	}
 	// Speed is both provider-gated (FastMode flag) and model-gated
 	// (per-provider model list in DefaultSupportsFastMode). Strip if either
 	// gate fails — the upstream rejects speed:"fast" elsewhere with a 400.
-	if req.Speed != nil && (!features.FastMode || !caps.SupportsFastMode(DefaultSupportsFastMode(provider, caps.Model()))) {
+	if req.Speed != nil && !g.carries(FeatureSpeed) {
 		req.Speed = nil
+		addRemoved(ctx, FeatureSpeed)
 	}
-	if req.OutputConfig != nil && req.OutputConfig.TaskBudget != nil && !caps.SupportsTaskBudgets(features.TaskBudgets) {
+	if req.OutputConfig != nil && req.OutputConfig.TaskBudget != nil && !g.carries(FeatureTaskBudget) {
 		req.OutputConfig.TaskBudget = nil
+		addRemoved(ctx, FeatureTaskBudget)
 		// Clean up an empty OutputConfig so it doesn't serialize as {}
 		if req.OutputConfig.Format == nil && req.OutputConfig.Effort == nil {
 			req.OutputConfig = nil
@@ -413,6 +537,7 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		} else {
 			req.Thinking = nil
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 	// output_config.effort — model-gated per
 	// https://platform.claude.com/docs/en/build-with-claude/effort. Models
@@ -423,10 +548,15 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		if req.OutputConfig.Format == nil && req.OutputConfig.TaskBudget == nil {
 			req.OutputConfig = nil
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 	// A kept effort snaps onto the model's ladder (xhigh/max on Opus 4.5, xhigh on 4.6 400 otherwise).
 	if req.OutputConfig != nil && req.OutputConfig.Effort != nil && schemas.IsAnthropicModel(caps.Model()) {
-		req.OutputConfig.Effort = new(caps.NormalizeReasoningEffort(*req.OutputConfig.Effort, DefaultEffortControl(caps.Model())))
+		normalized := caps.NormalizeReasoningEffort(*req.OutputConfig.Effort, DefaultEffortControl(caps.Model()))
+		if normalized != *req.OutputConfig.Effort {
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
+		}
+		req.OutputConfig.Effort = new(normalized)
 	}
 	// thinking.type — model-gated. Adaptive-only models (Opus 4.7+, Sonnet 5+,
 	// Fable/Mythos) removed extended thinking and reject the legacy shape with:
@@ -453,9 +583,11 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		// the caller sent it rather than switched to adaptive behind their back.
 		if req.Thinking.Type == "enabled" && RejectsEnabledThinking(caps) {
 			req.Thinking.Type = "adaptive"
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
-		if req.Thinking.Type == "adaptive" {
+		if req.Thinking.Type == "adaptive" && req.Thinking.BudgetTokens != nil {
 			req.Thinking.BudgetTokens = nil
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 	}
 	// thinking.type:"disabled" — rejected on always-on models, and on Opus 5+
@@ -468,6 +600,7 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 	if req.Thinking != nil && req.Thinking.Type == "between_tools" &&
 		!caps.SupportsBetweenToolsThinking(DefaultSupportsBetweenToolsThinking(model)) {
 		req.Thinking.Type = "disabled"
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 	if req.Thinking != nil && req.Thinking.Type == "disabled" {
 		var effort *string
@@ -477,6 +610,7 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		if RejectsDisabledThinking(caps, effort) {
 			req.Thinking.Type = "adaptive"
 			req.Thinking.BudgetTokens = nil
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 	}
 	// thinking.display:"updates" is a beta value, taken per model. Where it is not taken it 400s like an
@@ -484,22 +618,27 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 	if req.Thinking != nil && req.Thinking.Display != nil && *req.Thinking.Display == AnthropicThinkingDisplayUpdates &&
 		!SupportsThinkingDisplayUpdates(caps) {
 		req.Thinking.Display = new("omitted")
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 	// Runs after every thinking.type rewrite above so a block_binding left on a mode that
 	// cannot carry it (or on a host without the beta) is dropped instead of 400ing.
 	if req.Thinking != nil && req.Thinking.BlockBinding != nil &&
 		(!features.ThinkingBinding || !thinkingTypeTakesBlockBinding(req.Thinking.Type)) {
 		req.Thinking.BlockBinding = nil
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
-	if req.InferenceGeo != nil && !caps.SupportsInferenceGeo(features.InferenceGeo) {
+	if req.InferenceGeo != nil && !g.carries(FeatureInferenceGeo) {
 		req.InferenceGeo = nil
+		addRemoved(ctx, FeatureInferenceGeo)
 	}
 	if req.ServiceTier != nil && !features.ServiceTier {
 		req.ServiceTier = nil
+		schemas.AddAdaptation(ctx, schemas.AdaptationServiceTier)
 	}
 	// Cache diagnostics is Claude API only; elsewhere it 400s as an unknown field.
-	if req.Diagnostics != nil && !features.Diagnostics {
+	if req.Diagnostics != nil && !g.carries(FeatureDiagnostics) {
 		req.Diagnostics = nil
+		addRemoved(ctx, FeatureDiagnostics)
 	}
 	// Safeguards (Claude Code auto-mode classifier) is gated on the
 	// (provider, model) pair: the provider must carry the feature at all, and
@@ -507,9 +646,9 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 	// datasheet-overridable via SupportsSafeguards, so enabling a surface that
 	// starts accepting it is a catalog change. Fail-closed otherwise: a surface
 	// that refuses the field 400s the caller's real request.
-	if len(req.Safeguards) > 0 &&
-		(!features.Safeguards || !caps.SupportsSafeguards(DefaultSupportsSafeguards(provider, caps.Model()))) {
+	if len(req.Safeguards) > 0 && !g.carries(FeatureSafeguards) {
 		req.Safeguards = nil
+		addRemoved(ctx, FeatureSafeguards)
 	}
 	// cache_control.scope — strip on providers without PromptCachingScope
 	// support at every slot scope can live: top-level request, tools, system
@@ -517,60 +656,46 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 	// marshal-time SetStripCacheControlScope mechanism (vertex/utils.go:104,
 	// types.go MarshalJSON); after this strip runs, that marshal-time pass
 	// becomes a safe no-op for Vertex (nothing left to strip).
-	if !features.PromptCachingScope {
-		// Top-level.
-		if req.CacheControl != nil && req.CacheControl.Scope != nil {
-			req.CacheControl.Scope = nil
-			// If scope was the only meaningful field, drop the whole CacheControl
-			// so we don't serialize an empty object.
-			if req.CacheControl.TTL == nil && req.CacheControl.Type == "" {
-				req.CacheControl = nil
-			}
+	if !g.carries(FeatureCacheControlScope) {
+		// Each *CacheControl is shared with the caller's request (the
+		// conversion copies the pointer), so the scope is cleared on a copy:
+		// a later failover attempt on a scope-capable provider converts the
+		// same request and must still see it (BIT-2595).
+		scoped := false
+		strip := func(cc *schemas.CacheControl) *schemas.CacheControl {
+			scoped = scoped || (cc != nil && cc.Scope != nil && *cc.Scope != "")
+			return withoutCacheControlScope(cc)
 		}
-		// Per-tool cache_control.scope.
+		req.CacheControl = strip(req.CacheControl)
 		for i := range req.Tools {
-			if req.Tools[i].CacheControl != nil && req.Tools[i].CacheControl.Scope != nil {
-				req.Tools[i].CacheControl.Scope = nil
-				// Drop the parent if scope was the only meaningful field.
-				if req.Tools[i].CacheControl.TTL == nil && req.Tools[i].CacheControl.Type == "" {
-					req.Tools[i].CacheControl = nil
-				}
-			}
+			req.Tools[i].CacheControl = strip(req.Tools[i].CacheControl)
 		}
-		// System block scopes.
 		if req.System != nil {
 			for i := range req.System.ContentBlocks {
-				if req.System.ContentBlocks[i].CacheControl != nil && req.System.ContentBlocks[i].CacheControl.Scope != nil {
-					req.System.ContentBlocks[i].CacheControl.Scope = nil
-					if req.System.ContentBlocks[i].CacheControl.TTL == nil && req.System.ContentBlocks[i].CacheControl.Type == "" {
-						req.System.ContentBlocks[i].CacheControl = nil
-					}
-				}
+				req.System.ContentBlocks[i].CacheControl = strip(req.System.ContentBlocks[i].CacheControl)
 			}
 		}
-		// Message block scopes.
 		for mi := range req.Messages {
 			for ci := range req.Messages[mi].Content.ContentBlocks {
-				cc := req.Messages[mi].Content.ContentBlocks[ci].CacheControl
-				if cc != nil && cc.Scope != nil {
-					cc.Scope = nil
-					if cc.TTL == nil && cc.Type == "" {
-						req.Messages[mi].Content.ContentBlocks[ci].CacheControl = nil
-					}
-				}
+				block := &req.Messages[mi].Content.ContentBlocks[ci]
+				block.CacheControl = strip(block.CacheControl)
 			}
+		}
+		if scoped {
+			addRemoved(ctx, FeatureCacheControlScope)
 		}
 	}
 	// A credit token is bound to the platform that minted it, so it is meaningless
 	// (and rejected as an unknown field) on a provider without the feature.
-	if !features.FallbackCredit {
+	if !g.carries(FeatureFallbackCreditToken) && req.FallbackCreditToken != nil {
 		req.FallbackCreditToken = nil
+		addRemoved(ctx, FeatureFallbackCreditToken)
 	}
 	// Server-side fallback boundary markers are Anthropic-only. Replaying history that
 	// contains them onto a provider without the feature (e.g. a gateway fallback from
 	// Anthropic to Vertex) would forward an unknown content block and 400. The marker
 	// carries no user content, so dropping it is lossless for the conversation.
-	if !features.ServerSideFallback {
+	if !g.carries(FeatureFallbackBlock) {
 		for mi := range req.Messages {
 			blocks := req.Messages[mi].Content.ContentBlocks
 			if len(blocks) == 0 {
@@ -585,26 +710,27 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 			}
 			if len(kept) != len(blocks) {
 				req.Messages[mi].Content.ContentBlocks = kept
+				addRemoved(ctx, FeatureFallbackBlock)
 			}
 		}
+	}
+	// A replayed compaction block is forwarded where the model lacks compaction, and the provider
+	// answers. It is reported, not deleted, so refusal mode refuses it and every other body is unchanged.
+	// The ctx check skips the scan when nothing would record the report.
+	if ctx != nil && !g.carries(FeatureCompactionBlock) && hasCompactionBlock(req.Messages) {
+		addRemoved(ctx, FeatureCompactionBlock)
 	}
 	if req.ContextManagement != nil {
 		// Gate edits by their type — compaction vs context-editing flags.
 		kept := make([]ContextManagementEdit, 0, len(req.ContextManagement.Edits))
 		for _, edit := range req.ContextManagement.Edits {
-			switch edit.Type {
-			case ContextManagementEditTypeCompact:
-				if caps.SupportsCompaction(features.Compaction) {
-					kept = append(kept, edit)
-				}
-			case ContextManagementEditTypeClearToolUses, ContextManagementEditTypeClearThinking:
-				if caps.SupportsContextEditing(features.ContextEditing) {
-					kept = append(kept, edit)
-				}
-			default:
-				// Unknown edit type — keep and let upstream reject.
+			// Unknown edit types are kept for the upstream to reject.
+			if g.carriesEdits(contextEditKind(string(edit.Type))) {
 				kept = append(kept, edit)
 			}
+		}
+		if len(kept) < len(req.ContextManagement.Edits) {
+			addRemoved(ctx, FeatureContextManagement)
 		}
 		if len(kept) == 0 {
 			req.ContextManagement = nil
@@ -619,25 +745,30 @@ func stripUnsupportedAnthropicFields(req *AnthropicMessageRequest, provider sche
 		// defer_loading has its own beta (tool-search-tool-2025-10-19) as of
 		// current docs — it's no longer part of the AdvancedToolUse bundle. Gate
 		// on ToolSearch, not AdvancedToolUse (see AnthropicToolSearchBetaHeader).
-		if tool.DeferLoading != nil && !caps.SupportsToolSearch(features.ToolSearch) {
+		if tool.DeferLoading != nil && !g.carries(FeatureDeferLoading) {
 			tool.DeferLoading = nil
+			addRemoved(ctx, FeatureDeferLoading)
 		}
-		if len(tool.AllowedCallers) > 0 && !caps.SupportsAdvancedToolUse(features.AdvancedToolUse) {
+		if len(tool.AllowedCallers) > 0 && !g.carries(FeatureAllowedCallers) {
 			tool.AllowedCallers = nil
+			addRemoved(ctx, FeatureAllowedCallers)
 		}
 		// InputExamples has its own feature flag (InputExamples) because
 		// Bedrock supports the tool-examples-2025-10-29 header standalone —
 		// without the full advanced-tool-use-2025-11-20 bundle. On Anthropic
 		// and Azure, the bundle flag (AdvancedToolUse) is also set, so either
 		// gate would work there.
-		if len(tool.InputExamples) > 0 && !caps.SupportsInputExamples(features.InputExamples) {
+		if len(tool.InputExamples) > 0 && !g.carries(FeatureInputExamples) {
 			tool.InputExamples = nil
+			addRemoved(ctx, FeatureInputExamples)
 		}
-		if tool.EagerInputStreaming != nil && !caps.SupportsEagerInputStreaming(features.EagerInputStreaming) {
+		if tool.EagerInputStreaming != nil && !g.carries(FeatureEagerInputStreaming) {
 			tool.EagerInputStreaming = nil
+			addRemoved(ctx, FeatureEagerInputStreaming)
 		}
 		if tool.Strict != nil && !features.StructuredOutputs {
 			tool.Strict = nil
+			schemas.AddAdaptation(ctx, schemas.AdaptationStrict)
 		}
 	}
 }
@@ -655,6 +786,22 @@ func setRawServiceTier(jsonBody []byte, tier *schemas.BifrostServiceTier) ([]byt
 		return jsonBody, nil
 	}
 	return providerUtils.SetJSONField(jsonBody, "service_tier", want)
+}
+
+// withoutCacheControlScope returns cc without its scope, copying before the
+// write because cc is shared with the caller's request. A cache_control whose
+// scope was its only meaningful field is dropped (nil) rather than sent as
+// an empty object; one with no scope is returned unchanged.
+func withoutCacheControlScope(cc *schemas.CacheControl) *schemas.CacheControl {
+	if cc == nil || cc.Scope == nil {
+		return cc
+	}
+	if cc.TTL == nil && cc.Type == "" {
+		return nil
+	}
+	stripped := *cc
+	stripped.Scope = nil
+	return &stripped
 }
 
 // StripUnsupportedFieldsFromRawBody is the raw-JSON equivalent of
@@ -677,6 +824,14 @@ func setRawServiceTier(jsonBody []byte, tier *schemas.BifrostServiceTier) ([]byt
 // Unknown edit types in context_management: left in place for the provider
 // to reject (parity with the typed helper).
 func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelProvider, model string) ([]byte, error) {
+	return StripUnsupportedFieldsFromRawBodyReport(nil, jsonBody, provider, model)
+}
+
+// StripUnsupportedFieldsFromRawBodyReport is StripUnsupportedFieldsFromRawBody that
+// also records on ctx, when ctx is non-nil, every explicit Anthropic parameter it
+// removes (BifrostContextKeyRemovedFeatures) and every generic parameter it changes
+// (BifrostContextKeyAdaptations). The body it returns is the same either way.
+func StripUnsupportedFieldsFromRawBodyReport(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider, model string) ([]byte, error) {
 	if len(jsonBody) == 0 {
 		return jsonBody, nil
 	}
@@ -692,12 +847,14 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		}
 	}
 	caps := schemas.ResolveModelCaps(provider, model)
+	g := featureGate{provider: provider, features: features, caps: caps}
 
 	var err error
 
 	// diagnostics — undocumented Claude Code field; gated through the feature
 	// map like every other field. Only Anthropic direct keeps it (fail-closed).
-	if !features.Diagnostics && providerUtils.JSONFieldExists(jsonBody, "diagnostics") {
+	if !g.carries(FeatureDiagnostics) && providerUtils.JSONFieldExists(jsonBody, "diagnostics") {
+		reportRawRemoved(ctx, jsonBody, "diagnostics", FeatureDiagnostics)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "diagnostics")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw diagnostics: %w", err)
@@ -708,9 +865,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// the (provider, model) pair exactly as the typed path above: the provider
 	// must carry the feature and the pair must accept the field on the wire,
 	// both datasheet-overridable via SupportsSafeguards. Fail-closed otherwise.
-	if (!features.Safeguards ||
-		!caps.SupportsSafeguards(DefaultSupportsSafeguards(provider, caps.Model()))) &&
-		providerUtils.JSONFieldExists(jsonBody, "safeguards") {
+	if !g.carries(FeatureSafeguards) && providerUtils.JSONFieldExists(jsonBody, "safeguards") {
+		reportRawRemoved(ctx, jsonBody, "safeguards", FeatureSafeguards)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "safeguards")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw safeguards: %w", err)
@@ -719,7 +875,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 
 	// speed — provider AND model gate
 	if providerUtils.JSONFieldExists(jsonBody, "speed") {
-		if !features.FastMode || !caps.SupportsFastMode(DefaultSupportsFastMode(provider, caps.Model())) {
+		if !g.carries(FeatureSpeed) {
+			reportRawRemoved(ctx, jsonBody, "speed", FeatureSpeed)
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "speed")
 			if err != nil {
 				return nil, fmt.Errorf("strip raw speed: %w", err)
@@ -728,7 +885,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	}
 
 	// inference_geo
-	if !caps.SupportsInferenceGeo(features.InferenceGeo) && providerUtils.JSONFieldExists(jsonBody, "inference_geo") {
+	if !g.carries(FeatureInferenceGeo) && providerUtils.JSONFieldExists(jsonBody, "inference_geo") {
+		reportRawRemoved(ctx, jsonBody, "inference_geo", FeatureInferenceGeo)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "inference_geo")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw inference_geo: %w", err)
@@ -741,11 +899,13 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		if err != nil {
 			return nil, fmt.Errorf("strip raw service_tier: %w", err)
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationServiceTier)
 	}
 
 	// fallback_credit_token — bound to the minting platform, so a provider without
 	// the feature rejects it as an unknown field.
-	if !features.FallbackCredit {
+	if !g.carries(FeatureFallbackCreditToken) {
+		reportRawRemoved(ctx, jsonBody, "fallback_credit_token", FeatureFallbackCreditToken)
 		var err error
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "fallback_credit_token")
 		if err != nil {
@@ -758,7 +918,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// (e.g. a gateway fallback from Anthropic to Vertex) sends an unknown content
 	// block. The marker carries no user content, so dropping it is lossless.
 	// The byte prefilter keeps the common body (no fallback block) off the message walk.
-	if !features.ServerSideFallback && bytes.Contains(jsonBody, fallbackBlockTypeToken) {
+	if !g.carries(FeatureFallbackBlock) && bytes.Contains(jsonBody, fallbackBlockTypeToken) {
 		if msgs := providerUtils.GetJSONField(jsonBody, "messages"); msgs.IsArray() {
 			mi := -1
 			msgs.ForEach(func(_, msg gjson.Result) bool {
@@ -778,6 +938,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				if !dropped {
 					return true
 				}
+				addRemoved(ctx, FeatureFallbackBlock)
 				var kept []string
 				content.ForEach(func(_, block gjson.Result) bool {
 					if !isFallback(block) {
@@ -794,6 +955,12 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				return nil, fmt.Errorf("strip raw fallback blocks: %w", err)
 			}
 		}
+	}
+
+	// compaction content blocks — reported and forwarded, as the typed arm does (ctx nil: no scan).
+	if ctx != nil && !g.carries(FeatureCompactionBlock) &&
+		bytes.Contains(jsonBody, compactionBlockTypeToken) && rawHasCompactionBlock(jsonBody) {
+		addRemoved(ctx, FeatureCompactionBlock)
 	}
 
 	// messages[].output_config — per-message effort (beta mid-conversation-output-config).
@@ -861,7 +1028,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// and a message left with no content is dropped whole rather than sent empty.
 	//
 	// The typed path needs no twin: inlineMidConversationSystem keeps only the text blocks.
-	if !features.MidConvToolChanges && mayCarryToolChangeBlocks(jsonBody) {
+	if !g.carries(FeatureToolChangeBlock) && mayCarryToolChangeBlocks(jsonBody) {
 		if msgs := providerUtils.GetJSONField(jsonBody, "messages"); msgs.IsArray() {
 			type edit struct {
 				index   int
@@ -881,6 +1048,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 					blockType := AnthropicContentBlockType(block.Get("type").String())
 					if isToolChangeBlock(blockType) {
 						changed = true
+						addRemoved(ctx, FeatureToolChangeBlock)
 						return true
 					}
 					raw := block.Raw
@@ -891,6 +1059,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 							return false
 						}
 						changed = true
+						addRemoved(ctx, FeatureCompactionBlock)
 					}
 					kept = append(kept, raw)
 					return true
@@ -925,7 +1094,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	}
 
 	// mcp_servers
-	if !caps.SupportsMCP(features.MCP) && providerUtils.JSONFieldExists(jsonBody, "mcp_servers") {
+	if !g.carries(FeatureMCPServers) && providerUtils.JSONFieldExists(jsonBody, "mcp_servers") {
+		reportRawRemoved(ctx, jsonBody, "mcp_servers", FeatureMCPServers)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "mcp_servers")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw mcp_servers: %w", err)
@@ -950,7 +1120,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		// Always strip the skills key on Skills=false providers — critical on
 		// the raw path since bytes flow directly to the provider and an
 		// explicit empty array would still be rejected as unknown field.
-		if !caps.SupportsSkills(features.Skills) && hasSkillsField {
+		if !g.carries(FeatureContainerSkills) && hasSkillsField {
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "container.skills")
 			if err != nil {
 				return nil, fmt.Errorf("strip raw container.skills: %w", err)
@@ -959,11 +1129,16 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		drop := false
 		switch {
 		case hasNonEmptySkills:
-			drop = !caps.SupportsSkills(features.Skills)
+			drop = !g.carries(FeatureContainerSkills)
 		default:
-			drop = !features.ContainerBasic
+			drop = !g.carries(FeatureContainer)
 		}
 		if drop {
+			if hasNonEmptySkills {
+				addRemoved(ctx, FeatureContainerSkills)
+			} else if RawMeaningful(containerResult) {
+				addRemoved(ctx, FeatureContainer)
+			}
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "container")
 			if err != nil {
 				return nil, fmt.Errorf("strip raw container: %w", err)
@@ -972,7 +1147,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	}
 
 	// output_config.task_budget
-	if !caps.SupportsTaskBudgets(features.TaskBudgets) && providerUtils.JSONFieldExists(jsonBody, "output_config.task_budget") {
+	if !g.carries(FeatureTaskBudget) && providerUtils.JSONFieldExists(jsonBody, "output_config.task_budget") {
+		reportRawRemoved(ctx, jsonBody, "output_config.task_budget", FeatureTaskBudget)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "output_config.task_budget")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw output_config.task_budget: %w", err)
@@ -1011,11 +1187,13 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			if err != nil {
 				return nil, fmt.Errorf("set raw thinking.budget_tokens: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		} else {
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "thinking")
 			if err != nil {
 				return nil, fmt.Errorf("strip raw thinking: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 	}
 
@@ -1028,6 +1206,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		if err != nil {
 			return nil, fmt.Errorf("strip raw output_config.effort: %w", err)
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		if oc := providerUtils.GetJSONField(jsonBody, "output_config"); oc.IsObject() && len(oc.Map()) == 0 {
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "output_config")
 			if err != nil {
@@ -1042,6 +1221,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			if err != nil {
 				return nil, fmt.Errorf("normalize raw output_config.effort: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 	}
 
@@ -1068,6 +1248,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			if err != nil {
 				return nil, fmt.Errorf("rewrite raw thinking.type to adaptive: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 		// Covers both the request just rewritten above and one that arrived
 		// adaptive already, so the same conversation serializes identically
@@ -1078,6 +1259,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			if err != nil {
 				return nil, fmt.Errorf("strip raw thinking.budget_tokens: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 		}
 	}
 
@@ -1091,6 +1273,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		if err != nil {
 			return nil, fmt.Errorf("rewrite raw thinking.type to disabled: %w", err)
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 	if providerUtils.GetJSONField(jsonBody, "thinking.type").String() == "disabled" {
 		var effort *string
@@ -1102,11 +1285,13 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			if err != nil {
 				return nil, fmt.Errorf("rewrite raw thinking.type to adaptive: %w", err)
 			}
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 			if providerUtils.JSONFieldExists(jsonBody, "thinking.budget_tokens") {
 				jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "thinking.budget_tokens")
 				if err != nil {
 					return nil, fmt.Errorf("strip raw thinking.budget_tokens: %w", err)
 				}
+				schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 			}
 		}
 	}
@@ -1117,12 +1302,16 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 		if err != nil {
 			return nil, fmt.Errorf("rewrite raw thinking.display to omitted: %w", err)
 		}
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 
 	// thinking.block_binding — mirrors the typed path. Placed here, after the
 	// thinking.type rewrites above, so it sees the type that is actually sent.
 	if providerUtils.JSONFieldExists(jsonBody, "thinking.block_binding") &&
 		(!features.ThinkingBinding || !thinkingTypeTakesBlockBinding(providerUtils.GetJSONField(jsonBody, "thinking.type").String())) {
+		if RawMeaningful(providerUtils.GetJSONField(jsonBody, "thinking.block_binding")) {
+			schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
+		}
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "thinking.block_binding")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw thinking.block_binding: %w", err)
@@ -1130,7 +1319,8 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	}
 
 	// top-level cache_control.scope
-	if !features.PromptCachingScope && providerUtils.JSONFieldExists(jsonBody, "cache_control.scope") {
+	if !g.carries(FeatureCacheControlScope) && providerUtils.JSONFieldExists(jsonBody, "cache_control.scope") {
+		reportRawRemoved(ctx, jsonBody, "cache_control.scope", FeatureCacheControlScope)
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "cache_control.scope")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw cache_control.scope: %w", err)
@@ -1149,6 +1339,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// drop it entirely. Otherwise gate per edit.type.
 	if providerUtils.JSONFieldExists(jsonBody, "context_management") {
 		if !features.ContextManagementField {
+			reportRawRemoved(ctx, jsonBody, "context_management", FeatureContextManagement)
 			jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "context_management")
 			if err != nil {
 				return nil, fmt.Errorf("strip raw context_management: %w", err)
@@ -1158,17 +1349,12 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			// Collect indices to drop (iterate forwards, delete in reverse).
 			dropIndices := []int{}
 			for i, edit := range edits {
-				editType := edit.Get("type").String()
-				keep := true
-				switch editType {
-				case string(ContextManagementEditTypeCompact):
-					keep = caps.SupportsCompaction(features.Compaction)
-				case string(ContextManagementEditTypeClearToolUses), string(ContextManagementEditTypeClearThinking):
-					keep = caps.SupportsContextEditing(features.ContextEditing)
-				}
-				if !keep {
+				if !g.carriesEdits(contextEditKind(edit.Get("type").String())) {
 					dropIndices = append(dropIndices, i)
 				}
+			}
+			if len(dropIndices) > 0 {
+				addRemoved(ctx, FeatureContextManagement)
 			}
 			if len(dropIndices) == len(edits) {
 				// No edits to keep (either empty input or all unsupported) — drop the whole context_management.
@@ -1205,29 +1391,33 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			}
 			// defer_loading has its own beta (tool-search-tool-2025-10-19) as of
 			// current docs — gate on ToolSearch, not AdvancedToolUse.
-			if !caps.SupportsToolSearch(features.ToolSearch) {
+			if !g.carries(FeatureDeferLoading) {
 				if providerUtils.JSONFieldExists(jsonBody, base+".defer_loading") {
+					reportRawRemoved(ctx, jsonBody, base+".defer_loading", FeatureDeferLoading)
 					jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".defer_loading")
 					if err != nil {
 						return nil, fmt.Errorf("strip raw %s.defer_loading: %w", base, err)
 					}
 				}
 			}
-			if !caps.SupportsAdvancedToolUse(features.AdvancedToolUse) {
+			if !g.carries(FeatureAllowedCallers) {
 				if providerUtils.JSONFieldExists(jsonBody, base+".allowed_callers") {
+					reportRawRemoved(ctx, jsonBody, base+".allowed_callers", FeatureAllowedCallers)
 					jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".allowed_callers")
 					if err != nil {
 						return nil, fmt.Errorf("strip raw %s.allowed_callers: %w", base, err)
 					}
 				}
 			}
-			if !caps.SupportsInputExamples(features.InputExamples) && providerUtils.JSONFieldExists(jsonBody, base+".input_examples") {
+			if !g.carries(FeatureInputExamples) && providerUtils.JSONFieldExists(jsonBody, base+".input_examples") {
+				reportRawRemoved(ctx, jsonBody, base+".input_examples", FeatureInputExamples)
 				jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".input_examples")
 				if err != nil {
 					return nil, fmt.Errorf("strip raw %s.input_examples: %w", base, err)
 				}
 			}
-			if !caps.SupportsEagerInputStreaming(features.EagerInputStreaming) && providerUtils.JSONFieldExists(jsonBody, base+".eager_input_streaming") {
+			if !g.carries(FeatureEagerInputStreaming) && providerUtils.JSONFieldExists(jsonBody, base+".eager_input_streaming") {
+				reportRawRemoved(ctx, jsonBody, base+".eager_input_streaming", FeatureEagerInputStreaming)
 				jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".eager_input_streaming")
 				if err != nil {
 					return nil, fmt.Errorf("strip raw %s.eager_input_streaming: %w", base, err)
@@ -1238,8 +1428,10 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				if err != nil {
 					return nil, fmt.Errorf("strip raw %s.strict: %w", base, err)
 				}
+				schemas.AddAdaptation(ctx, schemas.AdaptationStrict)
 			}
-			if !features.PromptCachingScope && providerUtils.JSONFieldExists(jsonBody, base+".cache_control.scope") {
+			if !g.carries(FeatureCacheControlScope) && providerUtils.JSONFieldExists(jsonBody, base+".cache_control.scope") {
+				reportRawRemoved(ctx, jsonBody, base+".cache_control.scope", FeatureCacheControlScope)
 				jsonBody, err = providerUtils.DeleteJSONField(jsonBody, base+".cache_control.scope")
 				if err != nil {
 					return nil, fmt.Errorf("strip raw %s.cache_control.scope: %w", base, err)
@@ -1264,11 +1456,11 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// Pinned by TestStripUnsupportedFieldsFromRawBody_AllocationScaling.
 	// The byte prefilter skips both walks when no "scope" key can be present; each walk
 	// otherwise copies every block (and every message) just to look.
-	if !features.PromptCachingScope && bytes.Contains(jsonBody, cacheControlScopeKeyToken) {
+	if !g.carries(FeatureCacheControlScope) && bytes.Contains(jsonBody, cacheControlScopeKeyToken) {
 		if systemResult := providerUtils.GetJSONField(jsonBody, "system"); systemResult.Exists() && systemResult.IsArray() {
 			blocks := systemResult.Array()
 			rebuilt := make([][]byte, len(blocks))
-			changed := false
+			changed, scoped := false, false
 			for i, block := range blocks {
 				stripped, didStrip, stripErr := stripCacheControlScope([]byte(block.Raw))
 				if stripErr != nil {
@@ -1276,11 +1468,15 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				}
 				rebuilt[i] = stripped
 				changed = changed || didStrip
+				scoped = scoped || (didStrip && RawMeaningful(block.Get("cache_control.scope")))
 			}
 			if changed {
 				jsonBody, err = providerUtils.SetRawJSONField(jsonBody, "system", rawJSONArrayOf(rebuilt))
 				if err != nil {
 					return nil, fmt.Errorf("strip raw system cache_control.scope: %w", err)
+				}
+				if scoped {
+					addRemoved(ctx, FeatureCacheControlScope)
 				}
 			}
 		}
@@ -1289,7 +1485,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 			messagesCarryCacheControlScope(messagesResult) {
 			messages := messagesResult.Array()
 			rebuiltMessages := make([][]byte, len(messages))
-			anyMessageChanged := false
+			anyMessageChanged, scoped := false, false
 			for mi, msg := range messages {
 				rebuiltMessages[mi] = []byte(msg.Raw)
 				contentResult := msg.Get("content")
@@ -1306,6 +1502,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 					}
 					rebuiltBlocks[ci] = stripped
 					messageChanged = messageChanged || didStrip
+					scoped = scoped || (didStrip && RawMeaningful(block.Get("cache_control.scope")))
 				}
 				if messageChanged {
 					rebuiltMessages[mi], err = providerUtils.SetRawJSONField(rebuiltMessages[mi], "content", rawJSONArrayOf(rebuiltBlocks))
@@ -1319,6 +1516,9 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				jsonBody, err = providerUtils.SetRawJSONField(jsonBody, "messages", rawJSONArrayOf(rebuiltMessages))
 				if err != nil {
 					return nil, fmt.Errorf("strip raw messages cache_control.scope: %w", err)
+				}
+				if scoped {
+					addRemoved(ctx, FeatureCacheControlScope)
 				}
 			}
 		}
@@ -1378,6 +1578,20 @@ func IsOpus47Plus(model string) bool {
 	return strings.Contains(model, "4-7") || strings.Contains(model, "4.7") ||
 		strings.Contains(model, "4-8") || strings.Contains(model, "4.8") ||
 		IsOpus5Plus(model)
+}
+
+// IsClaude45Plus returns true for Claude 4.5 and later Opus, Sonnet, Haiku and the Fable/Mythos
+// family: the models Vertex documents for native structured outputs.
+func IsClaude45Plus(model string) bool {
+	m := strings.ToLower(model)
+	if strings.Contains(m, "opus") || strings.Contains(m, "sonnet") || strings.Contains(m, "haiku") {
+		for _, v := range []string{"4-5", "4.5", "4-6", "4.6", "4-7", "4.7", "4-8", "4.8"} {
+			if strings.Contains(m, v) {
+				return true
+			}
+		}
+	}
+	return IsOpus5Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m)
 }
 
 // IsOpus5Plus returns true for Claude Opus 5 (and later Opus 5.x). Opus 5 is a
@@ -2067,7 +2281,9 @@ func appendToSystemContent(existing *AnthropicContent, newContent AnthropicConte
 const AnthropicMaxCacheBreakpoints = 4
 
 // clampAnthropicCacheBreakpoints clears the EARLIEST cache_control markers when a request carries
-// more than the API accepts, and returns how many it cleared.
+// more than the API accepts, and returns how many it cleared. A cleared marker is client intent
+// that never reaches the wire, so it is recorded as AdaptationUnmapped (ADR 0087); callers run it
+// only when core builds the body, so a raw-bytes send never reports.
 //
 // Which end to drop matters. Caching is cumulative up to each breakpoint, so a marker later in
 // render order (tools -> system -> messages) anchors a strictly longer prefix. Dropping the
@@ -2078,7 +2294,7 @@ const AnthropicMaxCacheBreakpoints = 4
 // content blocks) so the two stay consistent. Like that walk, it does not descend into nested
 // tool_result content; a breakpoint there is counted by the API but not by this function, so the
 // clamp is conservative rather than exhaustive.
-func clampAnthropicCacheBreakpoints(req *AnthropicMessageRequest) int {
+func clampAnthropicCacheBreakpoints(ctx *schemas.BifrostContext, req *AnthropicMessageRequest) int {
 	if req == nil {
 		return 0
 	}
@@ -2118,6 +2334,7 @@ func clampAnthropicCacheBreakpoints(req *AnthropicMessageRequest) int {
 	for i := 0; i < excess; i++ {
 		*refs[i] = nil
 	}
+	schemas.AddAdaptation(ctx, schemas.AdaptationUnmapped)
 	return excess
 }
 
@@ -2505,6 +2722,21 @@ func computerUseBaseTool(toolType string) string {
 		return "bash"
 	}
 	return ""
+}
+
+// normalizedComputerUseSpec is the canonical {type, name} pair a computer-use family tool
+// (computer / text_editor / bash) is sent as for the model's generation; wantType is "" for a
+// type outside the family or a generation without a spec.
+func normalizedComputerUseSpec(caps schemas.ModelCaps, toolType string) (wantType, wantName string) {
+	base := computerUseBaseTool(toolType)
+	if base == "" {
+		return "", ""
+	}
+	generation := ComputerUseGeneration(caps)
+	if base == "text_editor" {
+		generation = TextEditorGeneration(caps)
+	}
+	return NormalizedToolSpec(generation, base)
 }
 
 // MapBifrostEffortToAnthropic maps a Bifrost effort level to an Anthropic effort level.
@@ -3251,6 +3483,16 @@ var providerToolVersionRemaps = map[schemas.ModelProvider][]ToolVersionRemap{
 	// Anthropic and Azure support all versions — no remaps needed
 }
 
+// remappedToolVersion returns the version provider downgrades toolType to, if it does.
+func remappedToolVersion(provider schemas.ModelProvider, toolType string) (string, bool) {
+	for _, remap := range providerToolVersionRemaps[provider] {
+		if toolType == remap.From {
+			return remap.To, true
+		}
+	}
+	return "", false
+}
+
 // unsupportedRawToolTypes lists tool type prefixes that should be rejected per provider
 // when found in raw request bodies (no remap possible, the feature itself is unsupported).
 var unsupportedRawToolTypes = map[schemas.ModelProvider][]string{
@@ -3366,18 +3608,16 @@ func hasProgrammaticCaller(callers []string) bool {
 	return false
 }
 
-// StripEmptyThinkingBlocks removes unsigned thinking content blocks, which
-// Anthropic would reject. An empty signature means the block came from a
-// non-Anthropic upstream (OpenAI never emits signatures; Anthropic always does),
-// so it is unsafe to replay to Anthropic. keepUnsigned keeps unsigned blocks that
-// carry thinking text, for upstreams that never sign their own thinking (vLLM,
-// SGLang); unsigned blocks with empty thinking are always stripped.
+// StripEmptyThinkingBlocks removes thinking content blocks that Anthropic would
+// reject or that carry nothing: those whose "thinking" member is missing or not a
+// string, and unsigned ones that are empty. An unsigned block came from a
+// non-Anthropic upstream (Anthropic always signs), so one with text is removed too
+// unless keepUnsigned is set, for upstreams that never sign their own thinking
+// (vLLM, SGLang).
 //
-// Signed blocks are kept even with empty thinking: thinking.display "omitted"
-// (the default on Opus 4.7+ and Claude 5.x) returns "thinking": "" with the
-// reasoning only in the signature, and Anthropic expects those blocks replayed
-// unchanged. The "thinking" field must be a JSON string. Missing fields (such
-// as with a Gemini thought signature) and non-string values are stripped.
+// A signed block is never removed, even with "thinking":"". Under omitted display
+// the signature holds the reasoning, encrypted, and Anthropic checks a turn's
+// consecutive thinking blocks together, so dropping some of them is a 400.
 //
 // The predicate must stay scoped to "thinking" blocks: "redacted_thinking"
 // blocks carry only an encrypted "data" payload (no thinking or signature
@@ -3390,6 +3630,14 @@ func hasProgrammaticCaller(callers []string) bool {
 // rewrite each affected message once and the messages array once.
 // Pinned by TestStripEmptyThinkingBlocks_AllocationScaling.
 func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error) {
+	return StripEmptyThinkingBlocksReport(nil, jsonBody, keepUnsigned)
+}
+
+// StripEmptyThinkingBlocksReport is StripEmptyThinkingBlocks that also records, when ctx is
+// non-nil, the reasoning adaptation when it removed an unsigned block with text: the model does
+// not see text the client replayed. Removing an empty or malformed block records nothing, since it
+// carries nothing the model could read. The body it returns is the same either way.
+func StripEmptyThinkingBlocksReport(ctx *schemas.BifrostContext, jsonBody []byte, keepUnsigned bool) ([]byte, error) {
 	messagesResult := providerUtils.GetJSONField(jsonBody, "messages")
 	if !messagesResult.Exists() || !messagesResult.IsArray() {
 		return jsonBody, nil
@@ -3400,6 +3648,7 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 	// Requests with nothing to strip are the common case and return the original
 	// bytes untouched, so they never pay for a copy.
 	keptByMessage := make(map[int][]gjson.Result)
+	droppedText := false
 	for mi, msg := range messages {
 		contentResult := msg.Get("content")
 		if !contentResult.Exists() || !contentResult.IsArray() {
@@ -3409,13 +3658,13 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 		stripped := false
 		kept := make([]gjson.Result, 0, len(blocks))
 		for _, block := range blocks {
-			if block.Get("type").String() == "thinking" {
-				thinking := block.Get("thinking")
-				if thinking.Type != gjson.String ||
-					(block.Get("signature").String() == "" && (thinking.Str == "" || !keepUnsigned)) {
-					stripped = true
-					continue
+			if shouldStripThinkingBlock(block, keepUnsigned) {
+				stripped = true
+				if ctx != nil && !droppedText {
+					thinking := block.Get("thinking")
+					droppedText = thinking.Type == gjson.String && thinking.Str != ""
 				}
+				continue
 			}
 			kept = append(kept, block)
 		}
@@ -3425,6 +3674,9 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 	}
 	if len(keptByMessage) == 0 {
 		return jsonBody, nil
+	}
+	if droppedText {
+		schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
 	}
 
 	// Pass 2: rebuild the messages array once. Untouched messages are copied verbatim
@@ -3455,6 +3707,20 @@ func StripEmptyThinkingBlocks(jsonBody []byte, keepUnsigned bool) ([]byte, error
 		return nil, fmt.Errorf("failed to strip empty thinking blocks: %w", err)
 	}
 	return jsonBody, nil
+}
+
+func shouldStripThinkingBlock(block gjson.Result, keepUnsigned bool) bool {
+	if block.Get("type").String() != "thinking" {
+		return false
+	}
+	thinking := block.Get("thinking")
+	if thinking.Type != gjson.String {
+		return true
+	}
+	if sig := block.Get("signature"); sig.Type == gjson.String && sig.Str != "" {
+		return false
+	}
+	return thinking.Str == "" || !keepUnsigned
 }
 
 // rawJSONArray concatenates the raw JSON of each result into a single array, without
@@ -3570,6 +3836,13 @@ func StripAutoInjectableTools(jsonBody []byte) ([]byte, error) {
 // rewritten to text_editor_20250728 + str_replace_based_edit_tool before
 // hitting Anthropic's strict Pydantic validator.
 func RemapRawToolVersionsForProvider(jsonBody []byte, provider schemas.ModelProvider, model string) ([]byte, error) {
+	return RemapRawToolVersionsForProviderReport(nil, jsonBody, provider, model)
+}
+
+// RemapRawToolVersionsForProviderReport is RemapRawToolVersionsForProvider that also
+// records tool_version on ctx, when ctx is non-nil, if a provider version remap
+// rewrote a tool the caller declared. The body it returns is the same either way.
+func RemapRawToolVersionsForProviderReport(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider, model string) ([]byte, error) {
 	toolsResult := providerUtils.GetJSONField(jsonBody, "tools")
 	if !toolsResult.Exists() || !toolsResult.IsArray() {
 		return jsonBody, nil
@@ -3693,8 +3966,7 @@ func RemapRawToolVersionsForProvider(jsonBody []byte, provider schemas.ModelProv
 	}
 
 	// Apply provider-specific version remaps (e.g. web_search downgrades for non-Anthropic providers)
-	remaps, ok := providerToolVersionRemaps[provider]
-	if !ok {
+	if _, ok := providerToolVersionRemaps[provider]; !ok {
 		return jsonBody, nil
 	}
 
@@ -3705,16 +3977,12 @@ func RemapRawToolVersionsForProvider(jsonBody []byte, provider schemas.ModelProv
 	anyRemapped := false
 	for i, tool := range tools {
 		remapped[i] = []byte(tool.Raw)
-		toolType := tool.Get("type").String()
-		for _, remap := range remaps {
-			if toolType == remap.From {
-				remapped[i], err = providerUtils.SetJSONField(remapped[i], "type", remap.To)
-				if err != nil {
-					return nil, fmt.Errorf("failed to remap tool type: %w", err)
-				}
-				anyRemapped = true
-				break
+		if to, ok := remappedToolVersion(provider, tool.Get("type").String()); ok {
+			remapped[i], err = providerUtils.SetJSONField(remapped[i], "type", to)
+			if err != nil {
+				return nil, fmt.Errorf("failed to remap tool type: %w", err)
 			}
+			anyRemapped = true
 		}
 	}
 	if anyRemapped {
@@ -3722,6 +3990,7 @@ func RemapRawToolVersionsForProvider(jsonBody []byte, provider schemas.ModelProv
 		if err != nil {
 			return nil, fmt.Errorf("failed to remap tool versions: %w", err)
 		}
+		addRemoved(ctx, FeatureToolVersion)
 	}
 
 	return jsonBody, nil
@@ -3763,12 +4032,68 @@ var betaHeaderPrefixToFeature = map[string]func(ProviderFeatureSupport) bool{
 
 // MergeBetaHeaders collects anthropic-beta values from provider ExtraHeaders and
 // per-request context headers, deduplicating them.
+// Client-sourced values (schemas.BifrostContextKeyClientAnthropicBeta) come last.
 func MergeBetaHeaders(ctx context.Context, providerExtraHeaders map[string]schemas.SecretVar) []string {
-	seen := make(map[string]bool)
+	return mergeBetaValues(providerExtraHeaders, contextBetaValues(ctx, schemas.BifrostContextKeyExtraHeaders, schemas.BifrostContextKeyPassthroughHeaders), clientBetaValues(ctx))
+}
+
+// clientBetaValues yields the client's own anthropic-beta values carried on ctx.
+func clientBetaValues(ctx context.Context) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		values, _ := ctx.Value(schemas.BifrostContextKeyClientAnthropicBeta).([]string)
+		for _, v := range values {
+			if !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+// contextBetaValues yields the anthropic-beta values of the context's header maps under keys.
+func contextBetaValues(ctx context.Context, keys ...schemas.BifrostContextKey) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, key := range keys {
+			ctxHeaders, ok := ctx.Value(key).(map[string][]string)
+			if !ok {
+				continue
+			}
+			for k, vals := range ctxHeaders {
+				if !strings.EqualFold(k, AnthropicBetaHeader) {
+					continue
+				}
+				for _, v := range vals {
+					if !yield(v) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// headerBetaValues yields the anthropic-beta values of a passthrough request's client headers,
+// header names matched case-insensitively.
+func headerBetaValues(headers map[string]string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for k, v := range headers {
+			if strings.EqualFold(k, AnthropicBetaHeader) && !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+// mergeBetaValues splits the anthropic-beta values of providerExtraHeaders, then of each source in
+// order, on commas and returns them trimmed and deduplicated in first-seen order.
+func mergeBetaValues(providerExtraHeaders map[string]schemas.SecretVar, sources ...iter.Seq[string]) []string {
+	var seen map[string]bool // allocated on the first value, so no betas cost nothing
 	var all []string
 	add := func(v string) {
 		for part := range strings.SplitSeq(v, ",") {
 			if t := strings.TrimSpace(part); t != "" && !seen[t] {
+				if seen == nil {
+					seen = make(map[string]bool)
+				}
 				seen[t] = true
 				all = append(all, t)
 			}
@@ -3779,25 +4104,30 @@ func MergeBetaHeaders(ctx context.Context, providerExtraHeaders map[string]schem
 			add(v.GetValue())
 		}
 	}
-
-	for _, key := range []schemas.BifrostContextKey{
-		schemas.BifrostContextKeyExtraHeaders,
-		schemas.BifrostContextKeyPassthroughHeaders,
-	} {
-		ctxHeaders, ok := ctx.Value(key).(map[string][]string)
-		if !ok {
-			continue
-		}
-		for k, vals := range ctxHeaders {
-			if !strings.EqualFold(k, AnthropicBetaHeader) {
-				continue
-			}
-			for _, v := range vals {
-				add(v)
-			}
+	for _, source := range sources {
+		for v := range source {
+			add(v)
 		}
 	}
 	return all
+}
+
+// ClaudeRouteBetas returns the anthropic-beta values a ClaudeRoute request carries that provider
+// accepts, and those it does not as dropped, nil when none.
+func ClaudeRouteBetas(ctx context.Context, safeHeaders map[string]string, providerExtraHeaders map[string]schemas.SecretVar, provider schemas.ModelProvider, overrides map[string]bool) (kept, dropped []string) {
+	// Only the extra headers: SetExtraHeaders writes them onto every request, while the OAuth
+	// passthrough headers are Anthropic-only and must not reach Vertex or Azure.
+	merged := mergeBetaValues(providerExtraHeaders, contextBetaValues(ctx, schemas.BifrostContextKeyExtraHeaders), headerBetaValues(safeHeaders))
+	if len(merged) == 0 {
+		return nil, nil
+	}
+	kept = FilterBetaHeadersForProvider(merged, provider, overrides)
+	for _, b := range merged {
+		if !slices.Contains(kept, b) {
+			dropped = append(dropped, b)
+		}
+	}
+	return kept, dropped
 }
 
 // clampToModelOutputCeiling lowers maxTokens to the target model's max_output_tokens: the datasheet row, else the static Claude table.
@@ -5677,7 +6007,7 @@ func attachWebSearchSourcesToCall(bifrostMessages []schemas.ResponsesMessage, to
 // server_tool_use id and attaches the discovered tool names. Mirrors
 // attachWebSearchSourcesToCall: the call item and its result block arrive as two
 // separate content blocks, matched on server_tool_use.id == result.tool_use_id.
-func attachToolSearchReferencesToCall(bifrostMessages []schemas.ResponsesMessage, toolUseID string, resultBlock AnthropicContentBlock) {
+func attachToolSearchReferencesToCall(bifrostMessages []schemas.ResponsesMessage, toolUseID string, resultBlock AnthropicContentBlock) bool {
 	for i := len(bifrostMessages) - 1; i >= 0; i-- {
 		msg := &bifrostMessages[i]
 		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeToolSearchCall ||
@@ -5696,8 +6026,9 @@ func attachToolSearchReferencesToCall(bifrostMessages []schemas.ResponsesMessage
 			msg.ResponsesToolMessage = &schemas.ResponsesToolMessage{}
 		}
 		msg.ResponsesToolMessage.ResponsesToolSearchCall = &schemas.ResponsesToolSearchCall{ToolReferences: refs}
-		return
+		return true
 	}
+	return false
 }
 
 // extractWebSearchSources extracts search sources from Anthropic content blocks.

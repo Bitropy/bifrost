@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,6 +26,8 @@ import (
 	"github.com/maximhq/bifrost/core/internal/memtest"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
@@ -1976,7 +1979,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 			Model:       "claude-opus-4-7",
 			Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-7")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, "claude-opus-4-7")
 		if req.Diagnostics == nil {
 			t.Error("expected diagnostics preserved for Anthropic")
 		}
@@ -1988,7 +1991,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 				Model:       "claude-opus-4-7",
 				Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 			}
-			stripUnsupportedAnthropicFields(req, provider, "claude-opus-4-7")
+			stripUnsupportedAnthropicFields(nil, req, provider, "claude-opus-4-7")
 			if req.Diagnostics != nil {
 				t.Errorf("expected diagnostics stripped for %s", provider)
 			}
@@ -2010,7 +2013,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Bedrock, "claude-opus-4-6")
 		if req.Container == nil {
 			t.Fatalf("expected container preserved (bare form valid with empty skills), got nil")
 		}
@@ -2029,7 +2032,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Bedrock, "claude-opus-4-6")
 		if req.Container != nil {
 			t.Errorf("expected whole container dropped for non-empty skills on Skills=false, got %v", req.Container)
 		}
@@ -2045,7 +2048,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, "claude-opus-4-6")
 		if req.Container == nil || req.Container.ContainerObject == nil {
 			t.Fatalf("expected container preserved on Skills=true provider, got %v", req.Container)
 		}
@@ -2068,7 +2071,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Vertex, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Vertex, "claude-sonnet-4-5")
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Vertex (ToolSearch=true), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2083,7 +2086,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Bedrock, "claude-sonnet-4-5")
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Bedrock (ToolSearch=true via InvokeModel routing), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2095,7 +2098,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 			Model: "claude-opus-5.5",
 			Tools: []AnthropicTool{{Name: "search", DeferLoading: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5")
+		stripUnsupportedAnthropicFields(nil, req, schemas.GithubCopilot, "claude-opus-5.5")
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for GitHub Copilot, got %v", req.Tools[0].DeferLoading)
 		}
@@ -2147,7 +2150,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 				Model: "claude-opus-4-8",
 				Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(strict)}},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.BedrockMantle, "claude-opus-4-8")
+			stripUnsupportedAnthropicFields(nil, req, schemas.BedrockMantle, "claude-opus-4-8")
 			if req.Tools[0].Strict != nil {
 				t.Errorf("expected strict cleared for Bedrock Mantle, got %v", *req.Tools[0].Strict)
 			}
@@ -2162,7 +2165,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 			Model: "claude-opus-4-8",
 			Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+		stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, "claude-opus-4-8")
 		if req.Tools[0].Strict == nil || !*req.Tools[0].Strict {
 			t.Errorf("expected strict preserved on StructuredOutputs=true provider, got %v", req.Tools[0].Strict)
 		}
@@ -2883,6 +2886,21 @@ func TestIsFableFamily(t *testing.T) {
 	}
 }
 
+func TestIsClaude45Plus(t *testing.T) {
+	for model, want := range map[string]bool{
+		"claude-sonnet-4-5@20250929": true,
+		"claude-haiku-4-5@20251001":  true,
+		"claude-opus-4-8":            true,
+		"claude-sonnet-5-5":          true,
+		"claude-fable-5-1":           true,
+		"claude-opus-4-1@20250805":   false,
+		"claude-sonnet-4@20250514":   false,
+		"claude-3-5-haiku":           false,
+	} {
+		assert.Equal(t, want, IsClaude45Plus(model), model)
+	}
+}
+
 // TestIsSonnet5Plus pins the Sonnet 5 predicate. Sonnet 5 adopts the Opus 4.7+
 // request surface (adaptive-only thinking, temperature/top_p/top_k removed). The
 // "sonnet-5" substring must NOT match "sonnet-4-5" or "3-5-sonnet".
@@ -3390,7 +3408,7 @@ func TestStripUnsupportedAnthropicFields_EffortGating(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stripUnsupportedAnthropicFields(tt.req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(nil, tt.req, schemas.Anthropic, tt.model)
 			if tt.wantOCNil {
 				if tt.req.OutputConfig != nil {
 					t.Fatalf("expected OutputConfig nil, got %+v", tt.req.OutputConfig)
@@ -3517,7 +3535,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 		})
 		t.Run(tt.model+"/"+tt.effort+"/typed", func(t *testing.T) {
 			req := &AnthropicMessageRequest{Model: tt.model, OutputConfig: &AnthropicOutputConfig{Effort: new(tt.effort)}}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, tt.model)
 			if req.OutputConfig == nil || req.OutputConfig.Effort == nil || *req.OutputConfig.Effort != tt.want {
 				t.Errorf("OutputConfig = %+v, want effort %q", req.OutputConfig, tt.want)
 			}
@@ -4744,16 +4762,89 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 			input:        `{"messages":[{"role":"user","content":"hello world"}]}`,
 			wantMsgConts: []int{-1},
 		},
+		{
+			name:          "keeps signed block with empty thinking, keepUnsigned",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:          "keeps signed block with text, keepUnsigned",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"abc123"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:         "strips signed block without a thinking member",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"abc123"}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips signed block without a thinking member, keepUnsigned",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"abc123"}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips signed block with non-string thinking",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":1,"signature":"abc123"}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips unsigned block with non-string thinking, keepUnsigned",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":1}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips unsigned empty block, keepUnsigned",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""},{"type":"thinking","thinking":""}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips empty block whose signature is a number or an object",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":123},{"type":"thinking","thinking":"","signature":{"a":"b"}}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "strips block with text whose signature is a number or an object",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":123},{"type":"thinking","thinking":"t","signature":{"a":"b"}}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:          "keeps unsigned block with text, keepUnsigned",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":123},{"type":"thinking","thinking":"t"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{2},
+		},
+		{
+			name:         "strips unsigned block with text and no signature member",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t"}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:          "redacted_thinking type is not affected, keepUnsigned",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripEmptyThinkingBlocks([]byte(tt.input), tt.keepUnsigned)
+			in := []byte(tt.input)
+			out, err := StripEmptyThinkingBlocks(in, tt.keepUnsigned)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if tt.wantUnchanged && string(out) != tt.input {
-				t.Errorf("expected body unchanged\ngot:  %s\nwant: %s", string(out), tt.input)
+			if tt.wantUnchanged && (len(out) == 0 || &out[0] != &in[0]) {
+				t.Errorf("expected the input slice back unchanged\ngot:  %s\nwant: %s", string(out), tt.input)
 			}
 			if tt.wantMsgConts == nil {
 				return
@@ -5576,7 +5667,7 @@ func TestSafeguardsBetaGatesAndOverrides(t *testing.T) {
 				if present {
 					req.Safeguards = json.RawMessage(`{}`)
 				}
-				stripUnsupportedAnthropicFields(req, provider, model)
+				stripUnsupportedAnthropicFields(nil, req, provider, model)
 				if err := AddMissingBetaHeadersToContext(ctx, req, provider); err != nil {
 					t.Fatal(err)
 				}
@@ -5819,7 +5910,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	}
 
 	req := mk("claude-opus-4-8")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+	stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, "claude-opus-4-8")
 	out, err := sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5831,7 +5922,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	// Anthropic direct is still model-gated: Haiku is outside the auto-mode model
 	// set, so the field is stripped rather than sent to a model that refuses it.
 	req = mk("claude-haiku-4-5")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+	stripUnsupportedAnthropicFields(nil, req, schemas.Anthropic, "claude-haiku-4-5")
 	out, err = sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5843,7 +5934,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
 		for _, model := range []string{"claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"} {
 			req := mk(model)
-			stripUnsupportedAnthropicFields(req, provider, model)
+			stripUnsupportedAnthropicFields(nil, req, provider, model)
 			out, err := sonic.Marshal(req)
 			if err != nil {
 				t.Fatalf("marshal request for %s/%s: %v", provider, model, err)
@@ -6779,4 +6870,256 @@ func TestParseJSONInput(t *testing.T) {
 			}
 		})
 	}
+}
+
+const claudeMessagesTestBody = `{"model":"claude-x","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":1024},` +
+	`"mcp_servers":[{"type":"url","url":"https://mcp.example/sse","name":"m"}],` +
+	`"tools":[{"type":"web_search_20260209","name":"web_search","max_uses":2}],` +
+	`"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"doc"},"citations":{"enabled":true},"cache_control":{"type":"ephemeral"}},` +
+	`{"type":"text","text":"see projects/x/locations/y and \"models/z\" please"}]}],"x_unknown":{"a":  1}}`
+
+func TestClaudeRouteBetas(t *testing.T) {
+	extra := map[string]schemas.SecretVar{"Anthropic-Beta": *schemas.NewSecretVar("context-1m-2025-08-07")}
+	tests := []struct {
+		name        string
+		client      map[string]string
+		provider    schemas.ModelProvider
+		wantKept    []string
+		wantDropped []string
+	}{
+		{"vertex drops unsupported and unknown", map[string]string{"anthropic-beta": " interleaved-thinking-2025-05-14,files-api-2025-04-14, x-unknown-1,context-1m-2025-08-07"}, schemas.Vertex,
+			[]string{"context-1m-2025-08-07", "interleaved-thinking-2025-05-14"}, []string{"files-api-2025-04-14", "x-unknown-1"}},
+		{"azure keeps files api", map[string]string{"ANTHROPIC-BETA": "files-api-2025-04-14"}, schemas.Azure,
+			[]string{"context-1m-2025-08-07", "files-api-2025-04-14"}, nil},
+		{"no client betas", nil, schemas.Vertex, []string{"context-1m-2025-08-07"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kept, dropped := ClaudeRouteBetas(context.Background(), tt.client, extra, tt.provider, nil)
+			if !reflect.DeepEqual(kept, tt.wantKept) || !reflect.DeepEqual(dropped, tt.wantDropped) {
+				t.Fatalf("kept %#v dropped %#v, want %#v %#v", kept, dropped, tt.wantKept, tt.wantDropped)
+			}
+		})
+	}
+	// Betas in the context's extra headers are written onto the request too, so they are filtered
+	// and reported like the client's, not removed silently with the header.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"anthropic-beta": {"files-api-2025-04-14,interleaved-thinking-2025-05-14"}})
+	// The OAuth passthrough headers are Anthropic-only and never reach Vertex or Azure.
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{"anthropic-beta": {"oauth-2025-04-20"}})
+	kept, dropped := ClaudeRouteBetas(ctx, map[string]string{"anthropic-beta": "interleaved-thinking-2025-05-14"}, extra, schemas.Vertex, nil)
+	if !reflect.DeepEqual(kept, []string{"context-1m-2025-08-07", "interleaved-thinking-2025-05-14"}) || !reflect.DeepEqual(dropped, []string{"files-api-2025-04-14"}) {
+		t.Fatalf("context betas: kept %#v dropped %#v", kept, dropped)
+	}
+	if kept, dropped := ClaudeRouteBetas(context.Background(), nil, nil, schemas.Vertex, nil); kept != nil || dropped != nil {
+		t.Fatalf("no betas: kept %#v dropped %#v", kept, dropped)
+	}
+}
+
+// TestAnthropicClaudeRoutePassthrough: the provider sends a ClaudeRoute request to the route's
+// endpoint, keeps the client query and forwards the body unchanged. Native anthropic forwards the
+// client betas unfiltered (an unknown one included) and reports none; a custom provider built on
+// anthropic withholds and reports them, unless the entry is a native vendor's split-off instance
+// (ClaudeNativeVendor), which is served as native. Usage is parsed on Messages only.
+func TestAnthropicClaudeRoutePassthrough(t *testing.T) {
+	type seen struct{ path, query, apiKey, betas, body string }
+	got := make(chan seen, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got <- seen{r.URL.Path, r.URL.RawQuery, r.Header.Get("x-api-key"), r.Header.Get("anthropic-beta"), string(body)}
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n"+
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n"+
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+			_, _ = io.WriteString(w, `{"input_tokens":7}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"type":"message","usage":{"input_tokens":7,"output_tokens":5}}`)
+	}))
+	t.Cleanup(srv.Close)
+	native := NewAnthropicProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: srv.URL}}, truncationTestLogger{})
+	custom := NewAnthropicProvider(&schemas.ProviderConfig{
+		NetworkConfig:        schemas.NetworkConfig{BaseURL: srv.URL},
+		CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: "my-anthropic", BaseProviderType: schemas.Anthropic},
+	}, truncationTestLogger{})
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-ant")}
+	const betas = "interleaved-thinking-2025-05-14,totally-unknown-2099"
+
+	tests := []struct {
+		name        string
+		provider    *AnthropicProvider
+		route       schemas.ClaudeRoute
+		nativeVend  bool
+		stream      bool
+		wantPath    string
+		wantBetas   string
+		wantDropped []string
+	}{
+		{"native messages unary", native, schemas.ClaudeRouteMessages, false, false, "/v1/messages", betas, nil},
+		{"native messages stream", native, schemas.ClaudeRouteMessages, false, true, "/v1/messages", betas, nil},
+		{"native count-tokens", native, schemas.ClaudeRouteCountTokens, false, false, "/v1/messages/count_tokens", betas, nil},
+		{"custom anthropic-base messages unary", custom, schemas.ClaudeRouteMessages, false, false, "/v1/messages", "",
+			[]string{"interleaved-thinking-2025-05-14", "totally-unknown-2099"}},
+		{"custom anthropic-base messages stream", custom, schemas.ClaudeRouteMessages, false, true, "/v1/messages", "",
+			[]string{"interleaved-thinking-2025-05-14", "totally-unknown-2099"}},
+		{"custom anthropic-base count-tokens", custom, schemas.ClaudeRouteCountTokens, false, false, "/v1/messages/count_tokens", "",
+			[]string{"interleaved-thinking-2025-05-14", "totally-unknown-2099"}},
+		{"split-off native vendor messages unary", custom, schemas.ClaudeRouteMessages, true, false, "/v1/messages", betas, nil},
+		{"split-off native vendor messages stream", custom, schemas.ClaudeRouteMessages, true, true, "/v1/messages", betas, nil},
+		{"split-off native vendor count-tokens", custom, schemas.ClaudeRouteCountTokens, true, false, "/v1/messages/count_tokens", betas, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := claudeMessagesTestBody
+			if tt.stream {
+				body = strings.Replace(body, `"max_tokens":64`, `"max_tokens":64,"stream":true`, 1)
+			}
+			req := &schemas.BifrostPassthroughRequest{
+				Method: http.MethodPost, RawQuery: "beta=true", Model: "claude-x",
+				Body: []byte(body), SafeHeaders: map[string]string{"Anthropic-Beta": betas}, ClaudeRoute: tt.route,
+				ClaudeNativeVendor: tt.nativeVend,
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var dropped []string
+			var usage *schemas.BifrostPassthroughUsage
+			if tt.stream {
+				ch, bifrostErr := tt.provider.PassthroughStream(ctx, truncationPassthroughPostHook, nil, key, req)
+				if bifrostErr != nil {
+					t.Fatalf("PassthroughStream: %s", bifrostErr.GetErrorString())
+				}
+				timeout := time.After(5 * time.Second)
+				for done := false; !done; {
+					select {
+					case chunk, ok := <-ch:
+						if !ok {
+							done = true
+							break
+						}
+						if chunk.BifrostError != nil {
+							t.Fatalf("stream error: %s", chunk.BifrostError.GetErrorString())
+						}
+						if !reflect.DeepEqual(chunk.BifrostPassthroughResponse.DroppedBetas, tt.wantDropped) {
+							t.Fatalf("chunk DroppedBetas = %#v, want %#v", chunk.BifrostPassthroughResponse.DroppedBetas, tt.wantDropped)
+						}
+						dropped = chunk.BifrostPassthroughResponse.DroppedBetas
+						if u := chunk.BifrostPassthroughResponse.PassthroughUsage; u != nil {
+							usage = u
+						}
+					case <-timeout:
+						t.Fatal("stream did not finish")
+					}
+				}
+			} else {
+				resp, bifrostErr := tt.provider.Passthrough(ctx, key, req)
+				if bifrostErr != nil {
+					t.Fatalf("Passthrough: %s", bifrostErr.GetErrorString())
+				}
+				dropped, usage = resp.DroppedBetas, resp.PassthroughUsage
+			}
+			if g, want := <-got, (seen{tt.wantPath, "beta=true", "sk-ant", tt.wantBetas, body}); g != want {
+				t.Fatalf("upstream saw\n %+v\nwant\n %+v", g, want)
+			}
+			if !reflect.DeepEqual(dropped, tt.wantDropped) {
+				t.Fatalf("DroppedBetas = %#v, want %#v", dropped, tt.wantDropped)
+			}
+			if tt.route == schemas.ClaudeRouteCountTokens {
+				if usage != nil {
+					t.Fatalf("count-tokens parsed usage %+v", usage)
+				}
+				return
+			}
+			if usage == nil || usage.LLMUsage == nil || usage.LLMUsage.PromptTokens != 7 || usage.LLMUsage.CompletionTokens != 5 {
+				t.Fatalf("usage = %+v", usage)
+			}
+		})
+	}
+}
+
+// TestClaudeNativeVendorIgnoredWithoutClaudeRoute: without ClaudeRoute no entry withholds betas, so
+// ClaudeNativeVendor changes nothing there and needs no validation.
+func TestClaudeNativeVendorIgnoredWithoutClaudeRoute(t *testing.T) {
+	custom := NewAnthropicProvider(&schemas.ProviderConfig{
+		CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: "my-anthropic", BaseProviderType: schemas.Anthropic},
+	}, truncationTestLogger{})
+	for _, nativeVendor := range []bool{false, true} {
+		var fr fasthttp.Request
+		req := &schemas.BifrostPassthroughRequest{SafeHeaders: map[string]string{"Anthropic-Beta": "b1"}, ClaudeNativeVendor: nativeVendor}
+		if dropped := custom.setPassthroughSafeHeaders(&fr, req); dropped != nil || string(fr.Header.Peek("Anthropic-Beta")) != "b1" {
+			t.Fatalf("ClaudeNativeVendor=%v: dropped %#v, beta %q", nativeVendor, dropped, fr.Header.Peek("Anthropic-Beta"))
+		}
+	}
+}
+
+// AC-21 (fork): the reporting strip records reasoning exactly when it removed a P4 block (unsigned,
+// with text). P1 (thinking absent or not a string) and P3 (unsigned, empty) removals, a kept signed
+// block and an untouched body record nothing, and the body is the plain strip's.
+func TestStripEmptyThinkingBlocksReport(t *testing.T) {
+	turn := func(blocks string) string {
+		return `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[` + blocks + `,{"type":"text","text":"a"}]}]}`
+	}
+	const (
+		p1     = `{"type":"thinking","signature":"S"}`
+		p3     = `{"type":"thinking","thinking":""}`
+		p4     = `{"type":"thinking","thinking":"unsigned text"}`
+		signed = `{"type":"thinking","thinking":"","signature":"S"}`
+	)
+	rows := []struct {
+		name         string
+		body         string
+		keepUnsigned bool
+		want         schemas.Adaptation
+	}{
+		{"P4 removed", turn(p4), false, schemas.AdaptationReasoning},
+		{"P4 among P1 and P3", turn(p1 + "," + p3 + "," + p4), false, schemas.AdaptationReasoning},
+		{"P1 removed", turn(p1), false, 0},
+		{"non-string thinking removed", turn(`{"type":"thinking","thinking":7}`), false, 0},
+		{"P3 removed", turn(p3), false, 0},
+		{"signed empty kept", turn(signed), false, 0},
+		{"P4 kept with keepUnsigned", turn(p4), true, 0},
+		{"untouched", turn(`{"type":"redacted_thinking","data":"x"}`), false, 0},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := refusalCtx(nil)
+			got, err := StripEmptyThinkingBlocksReport(ctx, []byte(row.body), row.keepUnsigned)
+			require.NoError(t, err)
+			plain, err := StripEmptyThinkingBlocks([]byte(row.body), row.keepUnsigned)
+			require.NoError(t, err)
+			assert.Equal(t, string(plain), string(got))
+			assert.Equal(t, row.want, schemas.AdaptationsFromContext(ctx))
+		})
+	}
+}
+
+// AC-21 (fork): both builders run the reporting strip, so an unsigned replayed thinking block with
+// text is removed and recorded as reasoning on chat and Responses.
+func TestBuild_UnsignedThinkingReplayIsReasoningAdaptation(t *testing.T) {
+	t.Run("chat", func(t *testing.T) {
+		ctx := refusalCtx(nil)
+		req := refusalChatRequest(t, schemas.Anthropic, "", nil)
+		req.Input = append(req.Input, schemas.ChatMessage{
+			Role:    schemas.ChatMessageRoleAssistant,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("answer")},
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+				{Index: 0, Type: schemas.BifrostReasoningDetailsTypeText, Text: schemas.Ptr("unsigned text")},
+			}},
+		}, schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("next")}})
+		body, bifrostErr := BuildAnthropicChatRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: schemas.Anthropic, Model: refusalTestModel})
+		require.Nil(t, bifrostErr)
+		assert.NotContains(t, string(body), "unsigned text")
+		assert.Equal(t, schemas.AdaptationReasoning, schemas.AdaptationsFromContext(ctx))
+	})
+	t.Run("responses", func(t *testing.T) {
+		ctx := refusalCtx(nil)
+		item := reasoningItem(nil, []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("unsigned text")}}, nil)
+		body, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, responsesReplay(item), AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		require.Nil(t, bifrostErr)
+		assert.NotContains(t, string(body), "unsigned text")
+		assert.Equal(t, schemas.AdaptationReasoning, schemas.AdaptationsFromContext(ctx))
+	})
 }

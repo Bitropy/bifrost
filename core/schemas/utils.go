@@ -777,6 +777,7 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 				copy.Content.ContentBlocks[i] = deepCopyChatContentBlock(block)
 			}
 		}
+		copy.Content.TextJoinOnWire = original.Content.TextJoinOnWire
 	}
 
 	// Deep copy ChatToolMessage if present
@@ -785,6 +786,10 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 		if original.ChatToolMessage.ToolCallID != nil {
 			copyToolCallID := *original.ChatToolMessage.ToolCallID
 			copy.ChatToolMessage.ToolCallID = &copyToolCallID
+		}
+		if original.ChatToolMessage.CacheControl != nil {
+			cc := *original.ChatToolMessage.CacheControl
+			copy.ChatToolMessage.CacheControl = &cc
 		}
 	}
 
@@ -811,6 +816,16 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 						EndIndex:   annotation.URLCitation.EndIndex,
 						Title:      annotation.URLCitation.Title,
 					},
+					Provider: annotation.Provider,
+				}
+				if annotation.StartIndex != nil {
+					copyAnnotation.StartIndex = Ptr(*annotation.StartIndex)
+				}
+				if annotation.EndIndex != nil {
+					copyAnnotation.EndIndex = Ptr(*annotation.EndIndex)
+				}
+				if annotation.Citation != nil {
+					copyAnnotation.Citation = append(json.RawMessage(nil), annotation.Citation...)
 				}
 				if annotation.URLCitation.URL != nil {
 					copyURL := *annotation.URLCitation.URL
@@ -829,6 +844,14 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 					copyAnnotation.URLCitation.Type = &copyType
 				}
 				copy.ChatAssistantMessage.Annotations[i] = copyAnnotation
+			}
+		}
+
+		if original.ChatAssistantMessage.ProviderBlocks != nil {
+			copy.ChatAssistantMessage.ProviderBlocks = make([]ChatProviderBlock, len(original.ChatAssistantMessage.ProviderBlocks))
+			for i, pb := range original.ChatAssistantMessage.ProviderBlocks {
+				pb.Block = append(json.RawMessage(nil), pb.Block...)
+				copy.ChatAssistantMessage.ProviderBlocks[i] = pb
 			}
 		}
 
@@ -1265,7 +1288,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.AdditionalProperties = &copyAdditionalProps
 	}
 	if original.Enum != nil {
-		copyParams.Enum = append([]string(nil), original.Enum...)
+		copyParams.Enum = slices.Clone(original.Enum)
 	}
 	if original.Defs != nil {
 		copyParams.Defs = deepCopyOrderedMap(original.Defs)
@@ -1276,6 +1299,10 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 	if original.Ref != nil {
 		ref := *original.Ref
 		copyParams.Ref = &ref
+	}
+	if original.Schema != nil {
+		schema := *original.Schema
+		copyParams.Schema = &schema
 	}
 	if original.Items != nil {
 		copyParams.Items = deepCopyOrderedMap(original.Items)

@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -6253,6 +6255,79 @@ func TestToOpenAIResponsesRequest_AccessPrograms_ProviderGating(t *testing.T) {
 	}
 }
 
+var mintedItemID = regexp.MustCompile(`"(fc_|rs_|msg_)[A-Za-z0-9]{50}"`)
+
+// claudeToolTurn is a chat request from a Claude conversation with a tool turn
+// whose assistant message carries reasoning (nil for none) and a marked text block.
+func claudeToolTurn(model string, reasoning []schemas.ChatReasoningDetails) *schemas.BifrostChatRequest {
+	eph := &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}
+	return &schemas.BifrostChatRequest{
+		Provider: "my-openai", Model: model,
+		Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("q")}},
+			{Role: schemas.ChatMessageRoleAssistant,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("reading"), CacheControl: eph}}},
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{
+					ReasoningDetails: reasoning,
+					ToolCalls: []schemas.ChatAssistantMessageToolCall{
+						{ID: schemas.Ptr("t1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("read"), Arguments: "{}"}},
+					}}},
+			{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("t1")}, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("x")}},
+		},
+		Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "read"}}}},
+	}
+}
+
+// openAIResponsesBody converts chat through the Responses API for its target
+// (cache_control carried for a Claude target) onto a custom OpenAI-base provider.
+func openAIResponsesBody(t *testing.T, chat *schemas.BifrostChatRequest) (string, schemas.Adaptation) {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	t.Cleanup(ctx.Cancel)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+	claude := schemas.IsAnthropicModelFamily(ctx, chat.Model)
+	out, err := providerUtils.MarshalSorted(ToOpenAIResponsesRequest(ctx, chat.ToResponsesRequestFor(ctx, claude)))
+	require.NoError(t, err)
+	return mintedItemID.ReplaceAllString(string(out), `"<minted>"`), schemas.AdaptationsFromContext(ctx)
+}
+
+// BIT-3177 S21: a Claude-named model on an OpenAI Responses egress cannot read
+// Claude's signatures, so replayed thinking is removed and recorded as the
+// reasoning adaptation. S22: the text block's cache_control is carried.
+func TestClaudeOnOpenAIResponses_ReasoningRemovedIsAdapted(t *testing.T) {
+	signed := func(text string) schemas.ChatReasoningDetails {
+		return schemas.ChatReasoningDetails{Type: schemas.BifrostReasoningDetailsTypeText, Text: schemas.Ptr(text), Signature: schemas.Ptr("sig")}
+	}
+	redacted := func(data string) schemas.ChatReasoningDetails {
+		return schemas.ChatReasoningDetails{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: schemas.Ptr(data)}
+	}
+	cases := []struct {
+		name      string
+		reasoning []schemas.ChatReasoningDetails
+	}{
+		{"thinking with text", []schemas.ChatReasoningDetails{signed("plan")}},
+		{"signed thinking with no text", []schemas.ChatReasoningDetails{signed("")}},
+		{"one redacted_thinking", []schemas.ChatReasoningDetails{redacted("enc")}},
+		{"two redacted_thinking", []schemas.ChatReasoningDetails{redacted("e1"), redacted("e2")}},
+		{"thinking and redacted_thinking", []schemas.ChatReasoningDetails{signed("plan"), redacted("enc")}},
+	}
+	// The text block's marker has no home on the OpenAI wire: unmapped (BIT-3246).
+	plain, none := openAIResponsesBody(t, claudeToolTurn("claude-sonnet-4-5", nil))
+	assert.Equal(t, schemas.AdaptationUnmapped, none)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, got := openAIResponsesBody(t, claudeToolTurn("claude-sonnet-4-5", tc.reasoning))
+			assert.Equal(t, schemas.AdaptationReasoning|schemas.AdaptationUnmapped, got)
+			assert.NotContains(t, body, "sig")
+			assert.NotContains(t, body, `"enc`)
+			assert.NotContains(t, body, `"plan"`)
+			// A content-only reasoning item is dropped; an encrypted-only one leaves the
+			// empty item the egress already sent before BIT-3177 (unchanged here).
+			assert.Equal(t, plain, regexp.MustCompile(`\{"summary":\[\],"id":"<minted>","type":"reasoning"\},`).ReplaceAllString(body, ""))
+		})
+	}
+}
+
 // TestOpenAIResponsesRequest_AccessProgramsNativeRoute pins the /openai/v1/responses
 // ingress: the OpenAI SDK body is decoded into OpenAIResponsesRequest, turned into
 // the neutral request, and must come back out on the OpenAI wire unchanged.
@@ -6838,6 +6913,183 @@ func BenchmarkVertexMusePublisherModel(b *testing.B) {
 			for b.Loop() {
 				ToOpenAIResponsesRequest(ctx, req)
 			}
+		})
+	}
+}
+
+// With no Claude reasoning the body is the pre-BIT-3177 one and only the lost
+// marker is recorded. The OpenAI wire has no home for an assistant output_text
+// block's cache_control, so S22's carried marker leaves these bytes unchanged.
+func TestClaudeOnOpenAIResponses_NoReasoningGolden(t *testing.T) {
+	signed := func(text string) schemas.ChatReasoningDetails {
+		return schemas.ChatReasoningDetails{Type: schemas.BifrostReasoningDetailsTypeText, Text: schemas.Ptr(text), Signature: schemas.Ptr("sig")}
+	}
+	redacted := func(data string) schemas.ChatReasoningDetails {
+		return schemas.ChatReasoningDetails{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: schemas.Ptr(data)}
+	}
+	const claudeGolden = `{"model":"claude-sonnet-4-5","input":[{"type":"message","role":"user","content":"q"},{"id":"<minted>","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"reading","annotations":[],"logprobs":[]}]},{"arguments":"{}","id":"<minted>","type":"function_call","call_id":"t1","name":"read"},{"type":"function_call_output","call_id":"t1","output":"x"}],"tools":[{"type":"function","name":"read"}]}`
+	const gptGolden = `{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"q"},{"id":"<minted>","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"reading","annotations":[],"logprobs":[]}]},{"arguments":"{}","id":"<minted>","type":"function_call","call_id":"t1","name":"read"},{"type":"function_call_output","call_id":"t1","output":"x"}],"tools":[{"type":"function","name":"read"}]}`
+	body, got := openAIResponsesBody(t, claudeToolTurn("claude-sonnet-4-5", nil))
+	assert.Equal(t, schemas.AdaptationUnmapped, got)
+	assert.Equal(t, claudeGolden, body)
+
+	// A non-Claude target: the S22 carry does not apply and no reasoning bit is
+	// recorded, even for a reasoning history the egress removes (S21 is the
+	// Claude route); the translation drops the marker (unmapped).
+	body, got = openAIResponsesBody(t, claudeToolTurn("gpt-4o", nil))
+	assert.Equal(t, schemas.AdaptationUnmapped, got)
+	assert.Equal(t, gptGolden, body)
+	_, got = openAIResponsesBody(t, claudeToolTurn("gpt-4o", []schemas.ChatReasoningDetails{signed(""), redacted("e1"), redacted("e2")}))
+	assert.Equal(t, schemas.AdaptationUnmapped, got)
+}
+
+// TestSamplingStrip_EveryBuilder runs one row table through the chat builder,
+// the Responses builder and ResponsesSamplingStrip: which sampling fields reach
+// the wire, and whether the attempt records AdaptationSampling.
+func TestSamplingStrip_EveryBuilder(t *testing.T) {
+	no := false
+	rows := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		effort   string
+		record   *schemas.ModelCapabilities
+		unset    bool // the request carries no sampling field
+		stripped bool
+		// responsesOnly: the chat builder applies no sampling rule on this host.
+		responsesOnly bool
+	}{
+		{name: "reasoning model, omitted effort", provider: schemas.OpenAI, model: "gpt-5-mini", stripped: true},
+		{name: "reasoning model on azure", provider: schemas.Azure, model: "gpt-5-mini", effort: "high", stripped: true},
+		{name: "gpt-5.4 effort none keeps sampling", provider: schemas.OpenAI, model: "gpt-5.4", effort: "none"},
+		{name: "non-reasoning model keeps sampling", provider: schemas.OpenAI, model: "gpt-4.1"},
+		{name: "supports_sampling false on any name", provider: schemas.Azure, model: "house-model", record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true},
+		{name: "supports_sampling false at effort none", provider: schemas.OpenAI, model: "gpt-5.4", effort: "none", record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true},
+		{
+			name: "supports_sampling false on a third-party host", provider: schemas.OpenRouter, model: "house-model",
+			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true, responsesOnly: true,
+		},
+		{
+			name: "explicit unsupported_fields false outranks the fact", provider: schemas.OpenAI, model: "house-model",
+			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no, UnsupportedFields: map[string]bool{schemas.FieldTemperature: false, schemas.FieldTopP: false}},
+		},
+		{name: "nothing to strip records nothing", provider: schemas.OpenAI, model: "gpt-5-mini", unset: true},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			if row.record != nil {
+				installCapabilityRecord(t, row.model, row.record)
+			}
+			var temp, topP *float64
+			if !row.unset {
+				temp, topP = schemas.Ptr(0.7), schemas.Ptr(0.9)
+			}
+			var effort *string
+			if row.effort != "" {
+				effort = schemas.Ptr(row.effort)
+			}
+			user := schemas.Ptr("hi")
+
+			ctx := samplingCtx(t)
+			chat := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: row.provider, Model: row.model,
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: user}}},
+				Params: &schemas.ChatParameters{Temperature: temp, TopP: topP, Reasoning: chatReasoning(effort)},
+			})
+			require.NotNil(t, chat)
+			chatStripped := row.stripped && !row.responsesOnly
+			assert.Equal(t, chatStripped || row.unset, chat.Temperature == nil && chat.TopP == nil, "chat wire")
+			assert.Equal(t, chatStripped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "chat bit")
+
+			ctx = samplingCtx(t)
+			resp := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: row.provider, Model: row.model,
+				Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: user}}},
+				Params: &schemas.ResponsesParameters{Temperature: temp, TopP: topP, Reasoning: responsesReasoning(effort)},
+			})
+			require.NotNil(t, resp)
+			assert.Equal(t, row.stripped || row.unset, resp.Temperature == nil && resp.TopP == nil, "responses wire")
+			assert.Equal(t, row.stripped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "responses bit")
+
+			s := ResponsesSamplingStrip(schemas.ResolveModelCaps(row.provider, row.model), row.provider, row.model, row.effort)
+			assert.Equal(t, row.stripped || row.unset && s.Temperature, s.Temperature, "exported decision: temperature")
+			assert.Equal(t, row.stripped || row.unset && s.TopP, s.TopP, "exported decision: top_p")
+		})
+	}
+}
+
+func samplingCtx(t *testing.T) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	t.Cleanup(ctx.Cancel)
+	return ctx
+}
+
+func chatReasoning(effort *string) *schemas.ChatReasoning {
+	if effort == nil {
+		return nil
+	}
+	return &schemas.ChatReasoning{Effort: effort}
+}
+
+func responsesReasoning(effort *string) *schemas.ResponsesParametersReasoning {
+	if effort == nil {
+		return nil
+	}
+	return &schemas.ResponsesParametersReasoning{Effort: effort}
+}
+
+// TestStripResponsesSampling_LogprobsOnACopy: top_logprobs and the logprobs
+// include go, the other include entries stay, and the caller's Include slice
+// is not edited through the shared backing array.
+func TestStripResponsesSampling_LogprobsOnACopy(t *testing.T) {
+	include := []string{"reasoning.encrypted_content", schemas.ResponsesIncludeOutputTextLogProbs}
+	p := schemas.ResponsesParameters{TopLogProbs: schemas.Ptr(2), Include: include}
+	all := SamplingStrip{TopP: true, Temperature: true, TopLogprobs: true, Logprobs: true}
+	require.True(t, stripResponsesSampling(&p, all))
+	assert.Nil(t, p.TopLogProbs)
+	assert.Equal(t, []string{"reasoning.encrypted_content"}, p.Include)
+	assert.Equal(t, []string{"reasoning.encrypted_content", schemas.ResponsesIncludeOutputTextLogProbs}, include, "the caller's slice is untouched")
+
+	ctx := samplingCtx(t)
+	resp := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI, Model: "gpt-5-mini",
+		Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ResponsesParameters{TopLogProbs: schemas.Ptr(2), Include: include},
+	})
+	require.NotNil(t, resp)
+	assert.Nil(t, resp.TopLogProbs)
+	assert.NotContains(t, resp.Include, schemas.ResponsesIncludeOutputTextLogProbs)
+	assert.True(t, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling))
+	assert.Contains(t, include, schemas.ResponsesIncludeOutputTextLogProbs, "the caller's params are untouched")
+}
+
+// TestCacheControlAdaptation_Responses: the chat→Responses translation and the
+// Responses serializer report a marker they lose, never one turned into a breakpoint.
+func TestCacheControlAdaptation_Responses(t *testing.T) {
+	marked := `[{"role":"system","content":"x",` + ccEph + `},{"role":"user","content":"hi"}]`
+	toolResult := `[{"role":"user","content":"q"},{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"t1","content":"ok",` + ccEph + `}]`
+	rows := []struct {
+		name, msgs, model  string
+		wantHas, wantLacks []string
+		wantUnmapped       bool
+	}{
+		{name: "gpt-4o drops in translation", msgs: marked, model: "gpt-4o", wantLacks: []string{"cache_control", "prompt_cache_breakpoint"}, wantUnmapped: true},
+		{name: "breakpoint model drops in translation", msgs: marked, model: "gpt-6.2-sol", wantLacks: []string{"cache_control", "prompt_cache_breakpoint"}, wantUnmapped: true},
+		{name: "claude on an OpenAI base strips", msgs: marked, model: "claude-haiku-4.5", wantLacks: []string{"cache_control", "prompt_cache_breakpoint"}, wantUnmapped: true},
+		{name: "tool result becomes a breakpoint", msgs: toolResult, model: "gpt-6.2-sol", wantHas: []string{"prompt_cache_breakpoint"}, wantLacks: []string{"cache_control"}},
+		{name: "null marker", msgs: `[{"role":"user","content":"x","cache_control":null}]`, model: "gpt-4o"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			chat := &schemas.BifrostChatRequest{Provider: "my-openai", Model: row.model, Input: decodeChatMessages(t, row.msgs)}
+			wire, a := openAIResponsesBody(t, chat)
+			for _, s := range row.wantHas {
+				assert.Contains(t, wire, s)
+			}
+			for _, s := range row.wantLacks {
+				assert.NotContains(t, wire, s)
+			}
+			assert.Equal(t, row.wantUnmapped, a.Has(schemas.AdaptationUnmapped), wire)
 		})
 	}
 }

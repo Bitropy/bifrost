@@ -49,6 +49,18 @@ type BifrostConfig struct {
 	MCPPerUserDiscoveryStore MCPDiscoveryStore
 
 	UsageEstimationTokenizers []string // Tokenizer families for cancelled-stream usage estimation; process-wide, see streamusage.Configure
+	// SkipPromptUsageEstimation keeps a streamed attempt from retaining its decoded request
+	// for the stream's lifetime: a cancelled stream's prompt is then never estimated
+	// (completion estimation and provider-reported usage are unchanged). For embedders
+	// whose requests do not hold the prompt text, or that bill without the estimate.
+	SkipPromptUsageEstimation bool
+	// KeepRootSchemaComposition sends a function tool's root oneOf/anyOf/allOf as declared on
+	// every provider converter that would otherwise flatten it for the model (OpenAI and Azure
+	// Chat Completions, OpenAI Responses, Gemini, Bedrock non-Claude). For embedders that adapt
+	// tool schemas themselves and report each change. Claude's input_schema normalization and
+	// code-mode stubs still flatten. Process-wide and one-way: once an Init or ReloadConfig sets
+	// it, it stays set for the process, so another instance cannot switch it back off.
+	KeepRootSchemaComposition bool
 }
 
 // ModelProvider represents the different AI model providers supported by Bifrost.
@@ -108,6 +120,7 @@ var SupportedBaseProviders = []ModelProvider{
 	HuggingFace,
 	Replicate,
 	Typesafe,
+	Vertex,
 }
 
 // StandardProviders is the list of all built-in (non-custom) providers.
@@ -192,6 +205,7 @@ const (
 	VideoEditRequest               RequestType = "video_edit"
 	VideoRetrieveRequest           RequestType = "video_retrieve"
 	VideoDownloadRequest           RequestType = "video_download"
+	VideoDownloadStreamRequest     RequestType = "video_download_stream"
 	VideoDeleteRequest             RequestType = "video_delete"
 	VideoListRequest               RequestType = "video_list"
 	VideoRemixRequest              RequestType = "video_remix"
@@ -328,6 +342,7 @@ const (
 	BifrostContextKeyStreamEndIndicator                  BifrostContextKey = "bifrost-stream-end-indicator"            // bool (set by bifrost - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyStreamGated                         BifrostContextKey = "bifrost-stream-gated"                    // bool (set by ctx.PauseStream/ResumeStream/EndStream when a plugin first engages the pause/resume gate; provider helpers use this as a fast-path check to skip Tracer.GateSend on streams that never engage the gate)
 	BifrostContextKeyStreamIdleTimeout                   BifrostContextKey = "bifrost-stream-idle-timeout"             // time.Duration (per-chunk idle timeout for streaming)
+	BifrostContextKeyStreamResponseHeaderTimeout         BifrostContextKey = "bifrost-stream-response-header-timeout"  // time.Duration (replaces the client ReadTimeout for a streamed response's header wait only; the request write, connect and unary reads keep the provider timeout; a ctx deadline still shortens it)
 	BifrostContextKeyStreamFirstTokenTimeout             BifrostContextKey = "bifrost-stream-first-token-timeout"      // time.Duration (TTFT deadline for streaming requests: an attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. Set by the routing plugin or an SDK caller)
 	BifrostContextKeyStreamAttemptAbort                  BifrostContextKey = "bifrost-stream-attempt-abort"            // *providerUtils.AttemptAbort (set by bifrost for one stream attempt with a first-token deadline - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyStreamCommitWatch                   BifrostContextKey = "bifrost-stream-commit-watch"             // bool (set by bifrost when a held stream attempt produces its first output; consumed by the pause/resume gate - DO NOT SET THIS MANUALLY)
@@ -463,6 +478,9 @@ const (
 	BifrostContextKeyProviderResponseHeaders             BifrostContextKey = "bifrost-provider-response-headers"          // map[string]string (set by provider handlers for response header forwarding)
 	BifrostContextKeyDroppedUnsupportedTools             BifrostContextKey = "bifrost-dropped-unsupported-tools"          // []string (set by provider request builders — tool type strings silently dropped because the target provider/model doesn't support them)
 	BifrostContextKeySafeguardsSent                      BifrostContextKey = "bifrost-safeguards-sent"                    // bool (set by the Anthropic request builder when the body sent upstream carries safeguards; cleared per fallback attempt)
+	BifrostContextKeyAdaptations                         BifrostContextKey = "bifrost-adaptations"                        // Adaptation (ORed by request builders and the embedder — the attempt's adapted generic parameters; copied to ExtraFields.Adaptations)
+	BifrostContextKeyRemovedFeatures                     BifrostContextKey = "bifrost-removed-features"                   // AnthropicFeature (ORed by the Anthropic-family strips — explicit parameters the target cannot carry: removed, or for compaction_block forwarded as before)
+	BifrostContextKeyClientAnthropicBeta                 BifrostContextKey = "bifrost-client-anthropic-beta"              // []string (set by the embedder — the client's own anthropic-beta values; forwarded, and refused in refusal mode when the target lacks them)
 	BifrostContextKeyMCPAddedTools                       BifrostContextKey = "bifrost-mcp-added-tools"                    // []string (set by bifrost - DO NOT SET THIS MANUALLY)) - list of tools added to the request by MCP, all the tool are in the format "clientName-toolName"
 	BifrostContextKeyMCPInstructionsInjected             BifrostContextKey = "bifrost-mcp-instructions-injected"          // bool (set by bifrost - DO NOT SET THIS MANUALLY) - guards the agent loop from stacking the instructions block on every turn
 	BifrostContextKeyMCPInstructionsText                 BifrostContextKey = "bifrost-mcp-instructions-text"              // *string (set by bifrost - DO NOT SET THIS MANUALLY) - the injected instructions block, so prompt-cache placement can skip it
@@ -484,11 +502,12 @@ const (
 	BifrostContextKeyLargePayloadPrefetchSize            BifrostContextKey = "bifrost-large-payload-prefetch-size"        // int (set by enterprise - DO NOT SET THIS MANUALLY)) prefetch buffer size for metadata extraction from large responses
 	BifrostContextKeyDeferredUsage                       BifrostContextKey = "bifrost-deferred-usage"                     // chan *BifrostLLMUsage (set by provider Phase B — delivers usage after response streaming completes)
 	BifrostContextKeyDeferredGuardrail                   BifrostContextKey = "bifrost-deferred-guardrail"                 // *DeferredGuardrailResult (set by enterprise guardrails plugin — output guardrail results that finish after the response was delivered; the log writer holds the row until they land)
-	BifrostContextKeyStreamAccumulatedUsage              BifrostContextKey = "bifrost-stream-accumulated-usage"           // *BifrostLLMUsage handle, set ONCE by a streaming provider and mutated in place as usage arrives; read on cancel/timeout to bill partial usage that the provider already consumed
+	BifrostContextKeyStreamAccumulatedUsage              BifrostContextKey = "bifrost-stream-accumulated-usage"           // *BifrostLLMUsage handle, set once per attempt by a streaming provider (core clears it before each streaming attempt) and mutated in place as usage arrives; read on cancel/timeout to bill partial usage that the provider already consumed
 	BifrostContextKeyStreamProviderJob                   BifrostContextKey = "bifrost-stream-provider-job"                // *BifrostPassthroughJob (set by a streaming provider - DO NOT SET THIS MANUALLY) - the stored run a background create started, so an error that ends the stream still reports it
 	BifrostContextKeyJobAccounting                       BifrostContextKey = "bifrost-job-accounting"                     // bool (set by the logging plugin) - job accounting settles the runs this request reports, so their usage moves off the request
 	BifrostContextKeyStreamUsageProvisional              BifrostContextKey = "bifrost-stream-usage-provisional"           // bool (set by the Anthropic stream handlers - DO NOT SET THIS MANUALLY) - true while only the provisional message_start usage has arrived this attempt
 	BifrostContextKeyDeferredLargePayloadMetadata        BifrostContextKey = "bifrost-deferred-large-payload-metadata"    // <-chan *LargePayloadMetadata (set by enterprise Phase B request — delivers metadata after body streaming)
+	BifrostContextKeyRequestBodyRewriter                 BifrostContextKey = "bifrost-request-body-rewriter"              // providerUtils.RequestBodyRewriter or *RequestBodyRewriteHook (set by the embedder — rewrites the provider-built request body at write time; see providers/utils/bodyrewrite.go)
 	BifrostContextKeySSEReaderFactory                    BifrostContextKey = "bifrost-sse-reader-factory"                 // *providerUtils.SSEReaderFactory (set by enterprise — replaces default bufio.Scanner SSE readers with streaming readers)
 	BifrostContextKeySessionID                           BifrostContextKey = "bifrost-session-id"                         // string session ID for the request (session stickiness)
 	BifrostContextKeySessionTTL                          BifrostContextKey = "bifrost-session-ttl"                        // time.Duration session TTL for the request (session stickiness)
@@ -900,6 +919,7 @@ type BifrostRequest struct {
 	VideoEditRequest             *BifrostVideoEditRequest
 	VideoRetrieveRequest         *BifrostVideoRetrieveRequest
 	VideoDownloadRequest         *BifrostVideoDownloadRequest
+	VideoDownloadStreamRequest   *BifrostVideoDownloadStreamRequest
 	VideoListRequest             *BifrostVideoListRequest
 	VideoRemixRequest            *BifrostVideoRemixRequest
 	VideoDeleteRequest           *BifrostVideoDeleteRequest
@@ -994,6 +1014,8 @@ func (br *BifrostRequest) GetRequestFields() (provider ModelProvider, model stri
 		return br.VideoRetrieveRequest.Provider, "", nil
 	case br.VideoDownloadRequest != nil:
 		return br.VideoDownloadRequest.Provider, "", nil
+	case br.VideoDownloadStreamRequest != nil:
+		return br.VideoDownloadStreamRequest.Provider, "", nil
 	case br.VideoListRequest != nil:
 		return br.VideoListRequest.Provider, "", nil
 	case br.VideoDeleteRequest != nil:
@@ -1154,6 +1176,8 @@ func (br *BifrostRequest) SetProvider(provider ModelProvider) {
 		br.VideoRetrieveRequest.Provider = provider
 	case br.VideoDownloadRequest != nil:
 		br.VideoDownloadRequest.Provider = provider
+	case br.VideoDownloadStreamRequest != nil:
+		br.VideoDownloadStreamRequest.Provider = provider
 	case br.VideoListRequest != nil:
 		br.VideoListRequest.Provider = provider
 	case br.VideoDeleteRequest != nil:
@@ -1552,6 +1576,7 @@ type BifrostResponse struct {
 	ImageGenerationStreamResponse *BifrostImageGenerationStreamResponse
 	VideoGenerationResponse       *BifrostVideoGenerationResponse
 	VideoDownloadResponse         *BifrostVideoDownloadResponse
+	VideoDownloadStreamResponse   *BifrostVideoDownloadStreamResponse
 	VideoListResponse             *BifrostVideoListResponse
 	LiveSession                   *LiveSessionLog // GPT Live: what a session's closing unit reports for its log row
 	VideoDeleteResponse           *BifrostVideoDeleteResponse
@@ -1643,6 +1668,8 @@ func (r *BifrostResponse) GetExtraFields() *BifrostResponseExtraFields {
 		return &r.VideoGenerationResponse.ExtraFields
 	case r.VideoDownloadResponse != nil:
 		return &r.VideoDownloadResponse.ExtraFields
+	case r.VideoDownloadStreamResponse != nil:
+		return &r.VideoDownloadStreamResponse.ExtraFields
 	case r.VideoListResponse != nil:
 		return &r.VideoListResponse.ExtraFields
 	case r.VideoDeleteResponse != nil:
@@ -1906,6 +1933,8 @@ func (r *BifrostResponse) PopulateExtraFields(requestType RequestType, provider 
 		setCoreExtraFields(&r.VideoGenerationResponse.ExtraFields, requestType, provider, originalModelRequested, resolvedModel)
 	case r.VideoDownloadResponse != nil:
 		setCoreExtraFields(&r.VideoDownloadResponse.ExtraFields, requestType, provider, originalModelRequested, resolvedModel)
+	case r.VideoDownloadStreamResponse != nil:
+		setCoreExtraFields(&r.VideoDownloadStreamResponse.ExtraFields, requestType, provider, originalModelRequested, resolvedModel)
 	case r.VideoListResponse != nil:
 		setCoreExtraFields(&r.VideoListResponse.ExtraFields, requestType, provider, originalModelRequested, resolvedModel)
 	case r.VideoDeleteResponse != nil:
@@ -2206,6 +2235,24 @@ type BifrostResponseExtraFields struct {
 	DroppedUnsupportedTools []string          `json:"dropped_unsupported_tools,omitempty"`
 	ProviderResponseHeaders map[string]string `json:"provider_response_headers,omitempty"` // HTTP response headers from the provider (filtered to exclude transport-level headers)
 	PassthroughPath         string            `json:"passthrough_path,omitempty"`          // Stripped provider path for passthrough requests, e.g. "/v1/chat/completions"
+	// Adaptations is the attempt's adaptation set (BifrostContextKeyAdaptations), on the unary
+	// response and on every stream chunk. Never serialized.
+	Adaptations Adaptation `json:"-"`
+	// AdaptedFeatures is the attempt's stripped explicit Anthropic parameters
+	// (AdaptedFeaturesFromContext), on the unary response and on every stream chunk. Never serialized.
+	AdaptedFeatures AnthropicFeature `json:"-"`
+	// ProviderBlockDrops counts the provider-block content a stream lost, on its final chunk.
+	// Never serialized.
+	ProviderBlockDrops ProviderBlockDrops `json:"-"`
+}
+
+// ProviderBlockDrops counts what a chat stream dropped from its provider blocks. Both stay
+// zero unless the upstream changes its stream shape.
+type ProviderBlockDrops struct {
+	// UnknownDelta counts deltas of a type the converter cannot fold into an open block.
+	UnknownDelta uint16
+	// Interleaved counts open blocks dropped because another block started before they stopped.
+	Interleaved uint16
 }
 
 type RoutingInfo struct {
@@ -2631,6 +2678,10 @@ type FallbackAttempt struct {
 	Type       string        `json:"type,omitempty"`
 	Message    string        `json:"message,omitempty"`
 	Skipped    bool          `json:"skipped,omitempty"` // never attempted: no provider config, or the request type has no fallback support
+	// Cause is the Go error the fallback's error wrapped (ErrorField.Error), for an in-process
+	// caller that tells a refusal raised by its own plugin from a provider's answer: a provider
+	// body can set a type or a message, never a Go error. Never serialized.
+	Cause error `json:"-"`
 }
 
 // BifrostErrorExtraFields contains additional fields in an error response.

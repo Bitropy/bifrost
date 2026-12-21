@@ -1210,6 +1210,27 @@ func ConvertBifrostFinishReasonToGemini(bifrostReason string) FinishReason {
 }
 
 // ConvertGeminiUsageMetadataToChatUsage converts Gemini usage metadata to Bifrost chat LLM usage
+// observeGeminiStreamUsage overwrites a stream's running usage handle with an
+// event's cumulative usageMetadata and the tier it reports served, so a stream
+// that fails before its final chunk (error event, read error, cancel, timeout)
+// bills the tokens and the served tier the provider already reported. A nil
+// handle or metadata leaves the handle as it was.
+func observeGeminiStreamUsage(handle *schemas.BifrostLLMUsage, metadata *GenerateContentResponseUsageMetadata) {
+	if handle == nil || metadata == nil {
+		return
+	}
+	usage := ConvertGeminiUsageMetadataToChatUsage(metadata)
+	tier := handle.ServiceTier
+	if t := mapGeminiTrafficTypeToBifrost(metadata.TrafficType); t != nil {
+		tier = t
+	} else if metadata.ServiceTier != "" {
+		mapped := mapGeminiServiceTierToBifrost(metadata.ServiceTier)
+		tier = &mapped
+	}
+	*handle = *usage
+	handle.ServiceTier = tier
+}
+
 func ConvertGeminiUsageMetadataToChatUsage(metadata *GenerateContentResponseUsageMetadata) *schemas.BifrostLLMUsage {
 	if metadata == nil {
 		return nil
@@ -1652,12 +1673,10 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
 	}
-	if params.Seed != nil {
-		seed, err := toGeminiSeed(*params.Seed)
-		if err != nil {
-			return config, err
-		}
-		config.Seed = seed
+	// Gemini's seed is an int32; on chat one outside that range is left out rather
+	// than wrapped into a different seed.
+	if params.Seed != nil && *params.Seed >= math.MinInt32 && *params.Seed <= math.MaxInt32 {
+		config.Seed = schemas.Ptr(int32(*params.Seed))
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)
@@ -1806,26 +1825,15 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 }
 
 // marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
-// dropping an explicit empty root required and bounding recursive maps that Gemini and
-// Vertex both reject.
+// bounding recursive maps that Gemini and Vertex both reject. An explicit empty root
+// required is carried as sent.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
 	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
-	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+	raw, err := providerUtils.MarshalSorted(params)
 	if err != nil || !bound {
 		return raw, err
 	}
 	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
-}
-
-// withoutEmptyRootRequired returns params without an explicit empty root required, copying
-// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
-func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
-	if params == nil || params.Required == nil || len(params.Required) > 0 {
-		return params
-	}
-	cp := *params
-	cp.Required = nil
-	return &cp
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
@@ -2474,7 +2482,7 @@ func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
 }
 
 // convertBifrostMessagesToGemini converts Bifrost messages to Gemini format
-func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
+func convertBifrostMessagesToGemini(ctx *schemas.BifrostContext, messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
 		allowedImageURLSchemes = defaultGeminiImageURLSchemes
 	}
@@ -2568,7 +2576,7 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 			var responseData json.RawMessage
 			var contentStr string
 
-			if content := schemas.FlattenToolResultMedia(message.Content, nil); content != nil {
+			if content := schemas.FlattenToolResultMedia(ctx, message.Content, nil); content != nil {
 				// Extract content string from ContentStr or ContentBlocks
 				if content.ContentStr != nil && *content.ContentStr != "" {
 					contentStr = *content.ContentStr

@@ -101,6 +101,9 @@ func (rt *ResponsesTool) ToChatTool() *ChatTool {
 		}
 	}
 
+	// The tool's cache_control (Anthropic ingress); egresses without one strip it.
+	ct.CacheControl = rt.CacheControl
+
 	// Convert custom tools
 	if rt.Type == ResponsesToolTypeCustom {
 		ct.Custom = &ChatToolCustom{Description: rt.Description}
@@ -427,11 +430,20 @@ func (tc *ResponsesToolChoice) ToChatToolChoice() *ChatToolChoice {
 // ToResponsesMessages converts a ChatMessage to one or more ResponsesMessages
 // This handles the expansion of assistant messages with tool calls into separate function_call messages
 func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
-	if cm == nil {
-		return []ResponsesMessage{}
-	}
+	messages, _ := cm.toResponsesMessages(false)
+	return messages
+}
 
-	var messages []ResponsesMessage
+// toResponsesMessages is ToResponsesMessages; carryCacheControl also copies
+// the message blocks' and tool calls' cache_control onto the Responses items
+// (ToResponsesRequestWithCacheControl). A tool result's marker
+// (ChatToolMessage.CacheControl) is always carried. droppedReasoning reports a
+// replayed reasoning detail left out: a signed one with no text, or an
+// encrypted token other than the last (one reasoning item holds one).
+func (cm *ChatMessage) toResponsesMessages(carryCacheControl bool) (messages []ResponsesMessage, droppedReasoning bool) {
+	if cm == nil {
+		return []ResponsesMessage{}, false
+	}
 
 	// Emit reasoning first so chat->responses->anthropic preserves reasoning content
 	// (Anthropic signatures, OpenAI encrypted/summary entries) for clients to echo back; see symmetric ToChatMessages buffering.
@@ -478,6 +490,8 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 							Text:      d.Text,
 							Signature: d.Signature,
 						})
+					} else if d.Signature != nil && *d.Signature != "" {
+						droppedReasoning = true
 					}
 				case BifrostReasoningDetailsTypeSummary:
 					if d.Summary != nil {
@@ -488,6 +502,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 					}
 				case BifrostReasoningDetailsTypeEncrypted:
 					if d.Data != nil {
+						droppedReasoning = droppedReasoning || encryptedContent != nil
 						encryptedContent = d.Data
 					}
 				}
@@ -537,7 +552,8 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 		// Text sent alongside the calls becomes its own message item ahead of them.
 		if cm.Content != nil && ((cm.Content.ContentStr != nil && *cm.Content.ContentStr != "") || len(cm.Content.ContentBlocks) > 0) {
 			textOnly := ChatMessage{Role: cm.Role, Content: cm.Content}
-			messages = append(messages, textOnly.ToResponsesMessages()...)
+			textMessages, _ := textOnly.toResponsesMessages(carryCacheControl)
+			messages = append(messages, textMessages...)
 		}
 		// Expand multiple tool calls into separate function_call items
 		for _, tc := range cm.ChatAssistantMessage.ToolCalls {
@@ -585,10 +601,13 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 					Arguments: argumentsPtr,
 				},
 			}
+			if carryCacheControl {
+				rm.CacheControl = tc.CacheControl
+			}
 
 			messages = append(messages, rm)
 		}
-		return messages
+		return messages, droppedReasoning
 	}
 
 	// Regular message conversion
@@ -704,6 +723,9 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 						Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 					}
 				}
+				if carryCacheControl {
+					rb.CacheControl = block.CacheControl
+				}
 
 				// Convert specific block types
 				if block.ImageURLStruct != nil {
@@ -756,6 +778,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 		if cm.ChatToolMessage.IsError != nil && *cm.ChatToolMessage.IsError {
 			rm.Status = Ptr("incomplete")
 		}
+		rm.CacheControl = cm.ChatToolMessage.CacheControl
 
 		// If tool output content exists, add it to function_call_output
 		// For function_call_output, get content from cm.Content since rm.Content is not set
@@ -814,7 +837,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 	}
 
 	messages = append(messages, rm)
-	return messages
+	return messages, droppedReasoning
 }
 
 // ToChatMessages converts a slice of ResponsesMessages back to ChatMessages
@@ -975,6 +998,9 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 			if rm.ResponsesToolMessage != nil {
 				tc := ChatAssistantMessageToolCall{
 					Type: Ptr("function"),
+					// A tool_use block's cache_control (Anthropic ingress) rides the
+					// item; the Anthropic chat egress puts it back on the tool_use.
+					CacheControl: rm.CacheControl,
 				}
 
 				if rm.ResponsesToolMessage.CallID != nil {
@@ -1088,8 +1114,11 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 		// Convert content (skip for refusal messages since refusal is already extracted)
 		if rm.Content != nil && (rm.Type == nil || *rm.Type != ResponsesMessageTypeRefusal) {
 			if rm.Content.ContentStr != nil ||
-				(len(rm.Content.ContentBlocks) == 1 &&
+				(len(rm.Content.ContentBlocks) == 1 && rm.Content.ContentBlocks[0].CacheControl == nil &&
 					(rm.Content.ContentBlocks[0].Type == ResponsesInputMessageContentBlockTypeText || rm.Content.ContentBlocks[0].Type == ResponsesOutputMessageContentTypeText)) {
+				// A single unmarked text block collapses to a string. A marked one
+				// stays a block below: a string has nowhere to carry its
+				// cache_control, and the Anthropic chat egress reads it off the block.
 				if rm.Content.ContentStr != nil {
 					cm.Content = &ChatMessageContent{
 						ContentStr: rm.Content.ContentStr,
@@ -1136,6 +1165,7 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 						Type:         chatBlockType,
 						Text:         block.Text,
 						GuardContent: block.GuardContent,
+						CacheControl: block.CacheControl,
 					}
 
 					// Convert specific block types
@@ -1169,6 +1199,10 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 				}
 				cm.Content = &ChatMessageContent{
 					ContentBlocks: chatBlocks,
+					// A single text block kept as a block only for its marker
+					// is still a string on every chat wire.
+					TextJoinOnWire: len(chatBlocks) == 1 && chatBlocks[0].Type == ChatContentBlockTypeText &&
+						chatBlocks[0].Text != nil && chatBlocks[0].CacheControl != nil,
 				}
 			}
 		}
@@ -1200,6 +1234,13 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 		if cm.Role == ChatMessageRoleTool &&
 			(cm.Content == nil || (cm.Content.ContentStr == nil && len(cm.Content.ContentBlocks) == 0)) {
 			cm.Content = &ChatMessageContent{ContentStr: Ptr("")}
+		}
+
+		// A tool_result's cache_control (Anthropic ingress) rides the
+		// function_call_output item; on the chat surface it rides the tool
+		// message, off every chat wire, for the Anthropic-family converters.
+		if cm.ChatToolMessage != nil && rm.CacheControl != nil {
+			cm.ChatToolMessage.CacheControl = rm.CacheControl
 		}
 
 		chatMessages = append(chatMessages, cm)
@@ -1408,6 +1449,38 @@ func (r *BifrostResponse) NormalizedUsage() *BifrostLLMUsage {
 
 // ToResponsesRequest converts a BifrostChatRequest to BifrostResponsesRequest format
 func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
+	return cr.toResponsesRequest(nil, false)
+}
+
+// ToResponsesRequestWithCacheControl is ToResponsesRequest carrying every
+// cache_control of the chat request — message blocks, tool calls, tools —
+// onto the Responses request (BIT-2764). For a target whose Responses egress
+// is the Anthropic Messages wire (a Claude model served through the Responses
+// API, e.g. Azure Claude): ToResponsesRequest carries only a tool result's
+// marker, which the OpenAI Responses egress turns into its single
+// prompt_cache_breakpoint (#6290), and the other markers would become
+// breakpoints there too.
+func (cr *BifrostChatRequest) ToResponsesRequestWithCacheControl() *BifrostResponsesRequest {
+	return cr.toResponsesRequest(nil, true)
+}
+
+// ToResponsesRequestFor is ToResponsesRequestWithCacheControl when carryCacheControl, else
+// ToResponsesRequest, for the request on ctx: under a request-body rewriter a tool result's
+// media placeholders leave the size out (ToolResultForResponses, BIT-2906). For a caller that
+// picks the cache_control treatment itself (bitrouter's engine reads the family off the wire model).
+func (cr *BifrostChatRequest) ToResponsesRequestFor(ctx *BifrostContext, carryCacheControl bool) *BifrostResponsesRequest {
+	return cr.toResponsesRequest(ctx, carryCacheControl)
+}
+
+// ToResponsesRequestForTarget is the chat request converted for the target it
+// is sent to through the Responses API: ToResponsesRequestWithCacheControl for
+// a Claude target (IsAnthropicModelFamily over cr.Model; its Responses egress
+// is the Anthropic Messages wire), ToResponsesRequest for any other (BIT-2764).
+func (cr *BifrostChatRequest) ToResponsesRequestForTarget(ctx *BifrostContext) *BifrostResponsesRequest {
+	return cr.toResponsesRequest(ctx, cr != nil && IsAnthropicModelFamily(ctx, cr.Model))
+}
+
+func (cr *BifrostChatRequest) toResponsesRequest(ctx *BifrostContext, carryCacheControl bool) *BifrostResponsesRequest {
 	if cr == nil {
 		return &BifrostResponsesRequest{}
 	}
@@ -1417,6 +1490,10 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 		Model:     cr.Model,
 		Fallbacks: cr.Fallbacks, // Copy fallbacks as-is
 	}
+	// Off a Claude target only a tool result's marker is carried; the rest are lost here.
+	if !carryCacheControl && (chatMessagesMarked(cr.Input, true) || cr.Params != nil && chatToolsMarked(cr.Params.Tools)) {
+		AddAdaptation(ctx, AdaptationUnmapped)
+	}
 
 	// Convert Input messages using existing ChatMessage.ToResponsesMessages()
 	var allResponsesMessages []ResponsesMessage
@@ -1425,9 +1502,15 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 		msg := &chatMsg
 		if chatMsg.Role == ChatMessageRoleTool {
 			// A function_call_output carries only the media every Responses provider reads.
-			msg = ToolResultForResponses(msg)
+			msg = ToolResultForResponses(ctx, msg)
 		}
-		responsesMessages := msg.ToResponsesMessages()
+		responsesMessages, droppedReasoning := msg.toResponsesMessages(carryCacheControl)
+		// carryCacheControl is set for a Claude target: ToResponsesRequestForTarget
+		// and an embedder's ToResponsesRequestFor read it off the model family
+		// (BIT-2764). A Claude target is the route S21 reports (BIT-3177).
+		if droppedReasoning && carryCacheControl {
+			AddAdaptation(ctx, AdaptationReasoning)
+		}
 		for i := range responsesMessages {
 			item := &responsesMessages[i]
 			if item.Type == nil || item.ResponsesToolMessage == nil || item.CallID == nil {
@@ -1487,6 +1570,9 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 			responsesTools := make([]ResponsesTool, 0, len(cr.Params.Tools))
 			for _, chatTool := range cr.Params.Tools {
 				responsesTool := chatTool.ToResponsesTool()
+				if carryCacheControl {
+					responsesTool.CacheControl = chatTool.CacheControl
+				}
 				responsesTools = append(responsesTools, *responsesTool)
 			}
 			brr.Params.Tools = responsesTools
@@ -1625,22 +1711,34 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 	return bcr
 }
 
+// sanitizeResponsesToolsForChatFallback keeps the function tools. A marker on a
+// tool it drops (a server tool, often a client's LAST tool, marking the whole
+// tool list) moves onto the nearest kept tool before it that has none: "cache
+// the tools up to here" then covers the same kept tools.
 func sanitizeResponsesToolsForChatFallback(tools []ResponsesTool) []ChatTool {
 	if len(tools) == 0 {
 		return nil
 	}
 
 	chatTools := make([]ChatTool, 0, len(tools))
+	carryCacheControl := func(cc *CacheControl) {
+		if cc != nil && len(chatTools) > 0 && chatTools[len(chatTools)-1].CacheControl == nil {
+			chatTools[len(chatTools)-1].CacheControl = cc
+		}
+	}
 	for _, responsesTool := range tools {
 		if responsesTool.Type != ResponsesToolTypeFunction {
+			carryCacheControl(responsesTool.CacheControl)
 			continue
 		}
 		if responsesTool.Name == nil || strings.TrimSpace(*responsesTool.Name) == "" {
+			carryCacheControl(responsesTool.CacheControl)
 			continue
 		}
 
 		chatTool := responsesTool.ToChatTool()
 		if chatTool == nil || chatTool.Function == nil || strings.TrimSpace(chatTool.Function.Name) == "" {
+			carryCacheControl(responsesTool.CacheControl)
 			continue
 		}
 
@@ -1892,6 +1990,26 @@ func chatLogProbsFromResponsesMessage(msg *ResponsesMessage) *BifrostLogProbs {
 	return &BifrostLogProbs{Content: content}
 }
 
+// chatLogProbsFromResponsesMessages concatenates the logprobs of every output
+// message ToChatMessages converted (sources), for a choice merged from them.
+func chatLogProbsFromResponsesMessages(output []ResponsesMessage, sources []int) *BifrostLogProbs {
+	var merged *BifrostLogProbs
+	for _, src := range sources {
+		if src < 0 {
+			continue
+		}
+		lp := chatLogProbsFromResponsesMessage(&output[src])
+		if lp == nil {
+			continue
+		}
+		if merged == nil {
+			merged = &BifrostLogProbs{}
+		}
+		merged.Content = append(merged.Content, lp.Content...)
+	}
+	return merged
+}
+
 // chatLogProbsFromTextLogProbs converts one output_text block's logprobs; empty yields nil.
 func chatLogProbsFromTextLogProbs(logprobs []ResponsesOutputMessageContentTextLogProb) *BifrostLogProbs {
 	if len(logprobs) == 0 {
@@ -1936,6 +2054,21 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 
 		finishReason := chatFinishReasonFromResponses(responsesResp.Status, responsesResp.IncompleteDetails, responsesResp.StopReason, responsesResp.Output)
 
+		// One response is one assistant turn: its message, reasoning and
+		// function_call items all belong to a single choice, the shape every chat
+		// client reads (choices[0]). Only a conversion that yields a non-assistant
+		// message keeps one choice per message.
+		// The merged choice carries every output message's logprobs, in output order.
+		var mergedLogProbs *BifrostLogProbs
+		if merged, ok := mergeAssistantOutputMessages(chatMessages); ok {
+			chatMessages = []ChatMessage{merged}
+			mergedLogProbs = chatLogProbsFromResponsesMessages(responsesResp.Output, sources)
+			sources = []int{-1}
+		}
+		for i := range chatMessages {
+			reasoningFromSummaries(chatMessages[i].ChatAssistantMessage)
+		}
+
 		// Create choices from chat messages
 		choices := make([]BifrostResponseChoice, 0, len(chatMessages))
 		for i, chatMsg := range chatMessages {
@@ -1951,6 +2084,8 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 			}
 			if src := sources[i]; src >= 0 {
 				choice.LogProbs = chatLogProbsFromResponsesMessage(&responsesResp.Output[src])
+			} else if mergedLogProbs != nil {
+				choice.LogProbs = mergedLogProbs
 			}
 			choices = append(choices, choice)
 		}
@@ -1971,6 +2106,119 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 	chatResp.ExtraFields.Provider = responsesResp.ExtraFields.Provider
 
 	return chatResp
+}
+
+// mergeAssistantOutputMessages folds the chat messages converted from one
+// Responses output into a single assistant message: text joined in output
+// order (as one string when every part is plain text, as content blocks
+// otherwise), reasoning and reasoning details concatenated, every tool call
+// kept and re-indexed 0..n-1. It reports false when the output yields no
+// message or any non-assistant one, leaving the caller's shape unchanged.
+func mergeAssistantOutputMessages(msgs []ChatMessage) (ChatMessage, bool) {
+	if len(msgs) == 0 {
+		return ChatMessage{}, false
+	}
+	for i := range msgs {
+		if msgs[i].Role != ChatMessageRoleAssistant {
+			return ChatMessage{}, false
+		}
+	}
+	merged := ChatMessage{Role: ChatMessageRoleAssistant, Name: msgs[0].Name}
+	var am *ChatAssistantMessage
+	var blocks []ChatContentBlock
+	var text strings.Builder
+	plain, hasContent := true, false
+	for i := range msgs {
+		if c := msgs[i].Content; c != nil && (c.ContentStr != nil || len(c.ContentBlocks) > 0) {
+			hasContent = true
+			if c.ContentStr != nil {
+				text.WriteString(*c.ContentStr)
+				blocks = append(blocks, ChatContentBlock{Type: ChatContentBlockTypeText, Text: c.ContentStr})
+			}
+			for _, b := range c.ContentBlocks {
+				if b.Type == ChatContentBlockTypeText && b.Text != nil {
+					text.WriteString(*b.Text)
+				} else {
+					plain = false
+				}
+				blocks = append(blocks, b)
+			}
+		}
+		src := msgs[i].ChatAssistantMessage
+		if src == nil {
+			continue
+		}
+		if am == nil {
+			am = &ChatAssistantMessage{}
+		}
+		mergeAssistantFields(am, src)
+	}
+	if hasContent {
+		if plain {
+			s := text.String()
+			merged.Content = &ChatMessageContent{ContentStr: &s}
+		} else {
+			merged.Content = &ChatMessageContent{ContentBlocks: blocks}
+		}
+	}
+	if am != nil {
+		for i := range am.ToolCalls {
+			am.ToolCalls[i].Index = uint16(i)
+		}
+		merged.ChatAssistantMessage = am
+	}
+	return merged, true
+}
+
+// reasoningFromSummaries gives an answer whose reasoning came only as
+// summaries (OpenAI's reasoning items carry summary parts, not text) the
+// joined summary text as its reasoning, the field chat clients read; the
+// Responses→chat stream conversion already surfaces the summary deltas there.
+// An answer that already has reasoning text keeps it.
+func reasoningFromSummaries(am *ChatAssistantMessage) {
+	if am == nil || am.Reasoning != nil {
+		return
+	}
+	var text strings.Builder
+	for _, d := range am.ReasoningDetails {
+		if d.Type != BifrostReasoningDetailsTypeSummary || d.Summary == nil {
+			continue
+		}
+		if text.Len() > 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(*d.Summary)
+	}
+	if text.Len() > 0 {
+		joined := text.String()
+		am.Reasoning = &joined
+	}
+}
+
+// mergeAssistantFields appends src's assistant fields onto dst: the first
+// refusal and audio win, reasoning text is joined with a newline, and the
+// list fields are concatenated.
+func mergeAssistantFields(dst, src *ChatAssistantMessage) {
+	if dst.Refusal == nil {
+		dst.Refusal = src.Refusal
+	}
+	if dst.Audio == nil {
+		dst.Audio = src.Audio
+	}
+	if src.Reasoning != nil {
+		if dst.Reasoning == nil {
+			dst.Reasoning = src.Reasoning
+		} else {
+			joined := *dst.Reasoning + "\n" + *src.Reasoning
+			dst.Reasoning = &joined
+		}
+	}
+	for _, d := range src.ReasoningDetails {
+		d.Index = len(dst.ReasoningDetails)
+		dst.ReasoningDetails = append(dst.ReasoningDetails, d)
+	}
+	dst.Annotations = append(dst.Annotations, src.Annotations...)
+	dst.ToolCalls = append(dst.ToolCalls, src.ToolCalls...)
 }
 
 // ChatToResponsesStreamState tracks state during Chat-to-Responses streaming conversion

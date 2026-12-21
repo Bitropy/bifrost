@@ -652,15 +652,20 @@ type ChatToolFunction struct {
 // (captured during UnmarshalJSON). When constructing programmatically, the default
 // struct field declaration order is used. This is critical because LLMs are
 // sensitive to JSON key ordering in tool schemas.
+//
+// Required, Enum, AnyOf, OneOf and AllOf are omitzero: nil means absent, an
+// empty slice means the client sent [] and is emitted. Leave them nil when
+// building a schema in Go unless an explicit [] is meant.
 type ToolFunctionParameters struct {
-	Type                 string                      `json:"type"`                           // Type of the parameters
+	Type                 string                      `json:"type,omitempty"`                 // Type of the parameters; omitted when the schema has none (root oneOf/anyOf/allOf, bare properties)
 	Description          *string                     `json:"description,omitempty"`          // Description of the parameters
-	Properties           *OrderedMap                 `json:"properties"`                     // Parameter properties - always include even if empty (required by JSON Schema and some providers like OpenAI)
+	Properties           *OrderedMap                 `json:"properties"`                     // Parameter properties - always include even if empty (required by JSON Schema and some providers like OpenAI); see MarshalJSON for a typeless schema
 	Required             []string                    `json:"required,omitzero"`              // Required parameter names; nil is omitted, [] is kept for strict zero-argument tools
 	AdditionalProperties *AdditionalPropertiesStruct `json:"additionalProperties,omitempty"` // Whether to allow additional properties
-	Enum                 []string                    `json:"enum,omitempty"`                 // Enum values for the parameters
+	Enum                 []string                    `json:"enum,omitzero"`                  // Enum values for the parameters
 
 	// JSON Schema definition fields
+	Schema      *string     `json:"$schema,omitempty"`     // JSON Schema dialect identifier (e.g. https://json-schema.org/draft/2020-12/schema)
 	Defs        *OrderedMap `json:"$defs,omitempty"`       // JSON Schema draft 2019-09+ definitions
 	Definitions *OrderedMap `json:"definitions,omitempty"` // Legacy JSON Schema draft-07 definitions
 	Ref         *string     `json:"$ref,omitempty"`        // Reference to definition
@@ -671,9 +676,9 @@ type ToolFunctionParameters struct {
 	MaxItems *int64      `json:"maxItems,omitempty"` // Maximum array length
 
 	// Composition fields (union types)
-	AnyOf []OrderedMap `json:"anyOf,omitempty"` // Union types (any of these schemas)
-	OneOf []OrderedMap `json:"oneOf,omitempty"` // Exclusive union types (exactly one of these)
-	AllOf []OrderedMap `json:"allOf,omitempty"` // Schema intersection (all of these)
+	AnyOf []OrderedMap `json:"anyOf,omitzero"` // Union types (any of these schemas)
+	OneOf []OrderedMap `json:"oneOf,omitzero"` // Exclusive union types (exactly one of these)
+	AllOf []OrderedMap `json:"allOf,omitzero"` // Schema intersection (all of these)
 
 	// String validation fields
 	Format    *string `json:"format,omitempty"`    // String format (email, date, uri, etc.)
@@ -698,10 +703,15 @@ type ToolFunctionParameters struct {
 }
 
 // MarshalJSON serializes ToolFunctionParameters while preserving the original
-// top-level key order when available. A client-supplied raw `{}` stays `{}`;
-// otherwise object schemas always emit `properties` as an object, never null.
+// top-level key order when available. A client-supplied raw `{}` stays `{}`.
+// An absent `type` stays absent: a root oneOf/anyOf/allOf or a bare
+// `properties` object is emitted without `"type":""`, which providers reject.
+// A schema with a `type` (or none of the schema fields at all) always emits
+// `properties` as an object, never null; a typeless schema with other fields
+// emits `properties` only when it has them, so it round-trips unchanged.
 func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
-	if t.explicitEmptyObject && !t.hasDefinedSchemaFields() {
+	hasFields := t.hasDefinedSchemaFields()
+	if t.explicitEmptyObject && !hasFields {
 		return []byte("{}"), nil
 	}
 	type Alias ToolFunctionParameters
@@ -717,16 +727,36 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 		}
 		return t.keyOrder.Apply(data)
 	}
-	if t.Properties == nil {
+	if t.Properties == nil && (t.Type != "" || !hasFields) {
 		// Initialize with an empty map (not nil values) so it marshals to {} instead of null
 		// Required by OpenAI and JSON Schema spec
 		t.Properties = &OrderedMap{values: make(map[string]interface{})}
 	}
-	data, err := MarshalSorted(Alias(t))
+	if t.Properties == nil {
+		// Typeless schema without properties: omit the key rather than emit null.
+		data, err := MarshalSorted(typelessToolFunctionParameters{toolFunctionParametersAlias: toolFunctionParametersAlias(t)})
+		if err != nil {
+			return nil, err
+		}
+		return t.keyOrder.Apply(data)
+	}
+	data, err := MarshalSorted(toolFunctionParametersAlias(t))
 	if err != nil {
 		return nil, err
 	}
 	return t.keyOrder.Apply(data)
+}
+
+// toolFunctionParametersAlias has ToolFunctionParameters' fields without its
+// methods, so marshaling it does not recurse into MarshalJSON.
+type toolFunctionParametersAlias ToolFunctionParameters
+
+// typelessToolFunctionParameters marshals a typeless schema that has no
+// properties: the shadowing Properties field (always nil here) drops the key
+// instead of emitting "properties":null.
+type typelessToolFunctionParameters struct {
+	toolFunctionParametersAlias
+	Properties *OrderedMap `json:"properties,omitempty"`
 }
 
 // UnmarshalJSON implements custom JSON unmarshalling for ToolFunctionParameters.
@@ -834,6 +864,17 @@ func (t *ToolFunctionParameters) Normalized() *ToolFunctionParameters {
 	return &out
 }
 
+// IsExplicitEmptyObject reports whether the schema is a client-supplied raw
+// `{}` with no schema field set since: the one shape MarshalJSON emits as `{}`.
+func (t *ToolFunctionParameters) IsExplicitEmptyObject() bool {
+	return t != nil && t.explicitEmptyObject && !t.hasDefinedSchemaFields()
+}
+
+// HasSchemaFields reports whether any JSON Schema keyword is set.
+func (t *ToolFunctionParameters) HasSchemaFields() bool {
+	return t.hasDefinedSchemaFields()
+}
+
 // hasDefinedSchemaFields reports whether the schema contains any real JSON Schema
 // fields, allowing MarshalJSON to distinguish an explicit raw `{}` from a
 // populated object schema such as `{"type":"object","properties":{}}`.
@@ -841,16 +882,16 @@ func (t *ToolFunctionParameters) hasDefinedSchemaFields() bool {
 	if t == nil {
 		return false
 	}
-	if t.Type != "" || t.Description != nil || len(t.Required) > 0 || t.AdditionalProperties != nil || len(t.Enum) > 0 {
+	if t.Type != "" || t.Description != nil || t.Required != nil || t.AdditionalProperties != nil || t.Enum != nil {
 		return true
 	}
-	if t.Properties != nil || t.Defs != nil || t.Definitions != nil || t.Ref != nil {
+	if t.Properties != nil || t.Schema != nil || t.Defs != nil || t.Definitions != nil || t.Ref != nil {
 		return true
 	}
 	if t.Items != nil || t.MinItems != nil || t.MaxItems != nil {
 		return true
 	}
-	if len(t.AnyOf) > 0 || len(t.OneOf) > 0 || len(t.AllOf) > 0 {
+	if t.AnyOf != nil || t.OneOf != nil || t.AllOf != nil {
 		return true
 	}
 	if t.Format != nil || t.Pattern != nil || t.MinLength != nil || t.MaxLength != nil {
@@ -1307,7 +1348,7 @@ func (cm *ChatMessage) UnmarshalJSON(data []byte) error {
 	}
 	// Only set if any field is populated
 	if assistantMsg.Refusal != nil || assistantMsg.Reasoning != nil ||
-		len(assistantMsg.ReasoningDetails) > 0 || len(assistantMsg.Annotations) > 0 ||
+		len(assistantMsg.ReasoningDetails) > 0 || len(assistantMsg.ProviderBlocks) > 0 || len(assistantMsg.Annotations) > 0 ||
 		len(assistantMsg.ToolCalls) > 0 || assistantMsg.Audio != nil || len(assistantMsg.Images) > 0 ||
 		len(assistantMsg.Context) > 0 {
 		cm.ChatAssistantMessage = &assistantMsg
@@ -1362,6 +1403,14 @@ func (cm *ChatMessage) AttachMessageCacheControl(marker *CacheControl) {
 type ChatMessageContent struct {
 	ContentStr    *string
 	ContentBlocks []ChatContentBlock
+
+	// TextJoinOnWire marks text the Responses→Chat fallback kept as text
+	// blocks only so a cache_control can ride a block (BIT-2764): marshalled
+	// onto a chat wire it is sent as the string it would otherwise have been,
+	// the blocks' texts joined with a newline and their markers dropped. The
+	// Anthropic-family converters read the blocks, markers included. Set only
+	// on blocks that are all text.
+	TextJoinOnWire bool
 }
 
 // MarshalJSON implements custom JSON marshalling for ChatMessageContent.
@@ -1375,11 +1424,35 @@ func (mc ChatMessageContent) MarshalJSON() ([]byte, error) {
 	if mc.ContentStr != nil {
 		return MarshalSorted(*mc.ContentStr)
 	}
+	if mc.TextJoinOnWire {
+		if text, ok := joinedText(mc.ContentBlocks); ok {
+			return MarshalSorted(text)
+		}
+	}
 	if mc.ContentBlocks != nil {
 		return MarshalSorted(mc.ContentBlocks)
 	}
 	// If both are nil, return null
 	return MarshalSorted(nil)
+}
+
+// joinedText is text blocks' texts joined with a newline; ok is false when a
+// block is not text.
+func joinedText(blocks []ChatContentBlock) (string, bool) {
+	if len(blocks) == 1 && blocks[0].Type == ChatContentBlockTypeText && blocks[0].Text != nil {
+		return *blocks[0].Text, true
+	}
+	var b strings.Builder
+	for i := range blocks {
+		if blocks[i].Type != ChatContentBlockTypeText || blocks[i].Text == nil {
+			return "", false
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(*blocks[i].Text)
+	}
+	return b.String(), len(blocks) > 0
 }
 
 // UnmarshalJSON implements custom JSON unmarshalling for ChatMessageContent.
@@ -1697,6 +1770,11 @@ type ChatToolMessage struct {
 	mcpResultIsText  bool                // whether the content made from it is mcpResultText
 	mcpResultText    string              // that text, copied so in-place edits show
 	mcpResultContent []string            // else its content blocks, as toolContentFields lists them
+	// CacheControl is a tool result's cache breakpoint (an Anthropic
+	// tool_result's cache_control, carried by the Responses→Chat fallback,
+	// BIT-2764). Not part of any chat wire: the Anthropic-family converters put
+	// it on the tool_result, every other converter ignores it.
+	CacheControl *CacheControl `json:"-"`
 }
 
 // ChatAssistantMessage represents a message in a chat conversation.
@@ -1706,9 +1784,23 @@ type ChatAssistantMessage struct {
 	Images           []ChatAssistantMessageImage      `json:"images,omitempty"`
 	Reasoning        *string                          `json:"reasoning,omitempty"`
 	ReasoningDetails []ChatReasoningDetails           `json:"reasoning_details,omitempty"`
+	ProviderBlocks   []ChatProviderBlock              `json:"provider_blocks,omitempty"`
 	Annotations      []ChatAssistantMessageAnnotation `json:"annotations,omitempty"`
 	ToolCalls        []ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`
 	Context          json.RawMessage                  `json:"context,omitempty"` // Azure On Your Data citations and intent, passed through untouched
+}
+
+// ProviderBlockAnthropic is the Anthropic content-block dialect. It names the
+// block's dialect, not the Bifrost provider, so Vertex and Azure Claude write it too.
+const ProviderBlockAnthropic = "anthropic"
+
+// ChatProviderBlock carries one provider content block the chat shape has no
+// member for, as the provider sent it. Index shares the counter of
+// reasoning_details, so a client replaying both keeps their relative order.
+type ChatProviderBlock struct {
+	Index    int             `json:"index"`
+	Provider string          `json:"provider"`
+	Block    json.RawMessage `json:"block"`
 }
 
 // MarshalJSON emits reasoning under both spellings the ecosystem uses.
@@ -1782,6 +1874,9 @@ func (cm *ChatAssistantMessage) UnmarshalJSON(data []byte) error {
 	if len(cm.Context) > 0 {
 		cm.Context = bytes.Clone(cm.Context)
 	}
+	for i := range cm.ProviderBlocks {
+		cm.ProviderBlocks[i].Block = bytes.Clone(cm.ProviderBlocks[i].Block)
+	}
 
 	// Map xAI's reasoning_content to Bifrost's Reasoning field
 	// This allows both OpenAI's "reasoning" and xAI's "reasoning_content" to work
@@ -1852,10 +1947,22 @@ type ChatAssistantMessageImage struct {
 	ImageURL ChatInputImage `json:"image_url"`
 }
 
+// ChatAnnotationTypeProviderCitation is a provider citation with no url_citation
+// equivalent (document and search-result locations), carried as the provider sent it.
+const ChatAnnotationTypeProviderCitation = "provider_citation"
+
 // ChatAssistantMessageAnnotation represents an annotation in a response.
+//
+// Provider, StartIndex, EndIndex and Citation are set only on a provider_citation and are
+// Bifrost extensions, stripped on the OpenAI wire. omitzero keeps a provider_citation free
+// of an empty url_citation and leaves every url_citation's bytes as they were.
 type ChatAssistantMessageAnnotation struct {
 	Type        string                                 `json:"type"`
-	URLCitation ChatAssistantMessageAnnotationCitation `json:"url_citation"`
+	URLCitation ChatAssistantMessageAnnotationCitation `json:"url_citation,omitzero"`
+	Provider    string                                 `json:"provider,omitempty"`
+	StartIndex  *int                                   `json:"start_index,omitempty"`
+	EndIndex    *int                                   `json:"end_index,omitempty"`
+	Citation    json.RawMessage                        `json:"citation,omitempty"`
 }
 
 // ChatAssistantMessageAnnotationCitation represents a citation in a response.
@@ -2030,10 +2137,11 @@ type ChatStreamResponseChoiceDelta struct {
 	Images           []ChatAssistantMessageImage      `json:"images,omitempty"`    // Generated images, whole per chunk
 	Reasoning        *string                          `json:"reasoning,omitempty"` // May be empty string or null
 	ReasoningDetails []ChatReasoningDetails           `json:"reasoning_details,omitempty"`
-	Annotations      []ChatAssistantMessageAnnotation `json:"annotations,omitempty"`   // URL citations from web search
-	ToolCalls        []ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`    // If tool calls used (supports incremental updates)
-	ExtraContent     json.RawMessage                  `json:"extra_content,omitempty"` // Provider-specific metadata (e.g. Gemini thought markers, thought_signature)
-	Context          json.RawMessage                  `json:"context,omitempty"`       // Azure On Your Data citations and intent, passed through untouched
+	ProviderBlocks   *[]ChatProviderBlock             `json:"provider_blocks,omitempty"` // at most one entry, on the block's last event
+	Annotations      []ChatAssistantMessageAnnotation `json:"annotations,omitempty"`     // URL citations from web search
+	ToolCalls        []ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`      // If tool calls used (supports incremental updates)
+	ExtraContent     json.RawMessage                  `json:"extra_content,omitempty"`   // Provider-specific metadata (e.g. Gemini thought markers, thought_signature)
+	Context          json.RawMessage                  `json:"context,omitempty"`         // Azure On Your Data citations and intent, passed through untouched
 }
 
 // MarshalJSON emits reasoning under both spellings, matching
@@ -2171,13 +2279,15 @@ type BifrostLLMUsage struct {
 	StateTokensDropped *int     `json:"state_tokens_dropped,omitempty"`
 	Truncated          *bool    `json:"truncated,omitempty"`
 	TruncatedQuestions []string `json:"truncated_questions,omitempty"`
-	// Served Anthropic tier (fast mode / data residency), carried internally so
-	// cancel/timeout billing (which reads a bare usage via BilledUsage) can apply
-	// the tier multiplier. json:"-" keeps them out of every serialized usage payload.
-	Speed        *string `json:"-"`
-	InferenceGeo *string `json:"-"`
+	// Served Anthropic tier (service tier / fast mode / data residency), carried
+	// internally so the billing of a failed stream (which reads a bare usage via
+	// BilledUsage) can apply the tier multiplier. json:"-" keeps them out of every
+	// serialized usage payload.
+	ServiceTier  *BifrostServiceTier `json:"-"`
+	Speed        *string             `json:"-"`
+	InferenceGeo *string             `json:"-"`
 	// Model that actually served the turn after a server-side fallback handoff.
-	// Carried here for the same reason as the two above: the bare-usage billing path
+	// Carried here for the same reason as the three above: the bare-usage billing path
 	// (CalculateCostForUsage) never sees RoutingInfo, so without it a fallback-served
 	// turn is priced at the requested model's rates.
 	ServerSideFallbackModel *string                  `json:"-"`
@@ -2520,6 +2630,7 @@ func mergeTokenUsageEstimation(base, add *TokenUsageEstimation) *TokenUsageEstim
 
 type ToolUsage struct {
 	WebSearch *WebSearchToolUsage `json:"web_search,omitempty"`
+	WebFetch  *WebFetchToolUsage  `json:"web_fetch,omitempty"`
 	ImageGen  *ImageGenToolUsage  `json:"image_gen,omitempty"`
 	// ImageGenModel is the image model the request's tool asked for. Bifrost derives it; no provider reports it.
 	ImageGenModel string `json:"image_gen_model,omitempty"`
@@ -2559,7 +2670,7 @@ func (t *ToolUsage) withoutZeroImageGen() *ToolUsage {
 		return t
 	}
 	t.ImageGen = nil
-	if t.WebSearch == nil && len(t.ContainerSessions) == 0 {
+	if t.WebSearch == nil && t.WebFetch == nil && len(t.ContainerSessions) == 0 {
 		return nil
 	}
 	return t
@@ -2592,7 +2703,7 @@ func (t *ToolUsage) withoutDerivedFields() *ToolUsage {
 	if t == nil || (t.ContainerSessions == nil && t.ImageGenModel == "") {
 		return t
 	}
-	if t.WebSearch == nil && t.ImageGen == nil {
+	if t.WebSearch == nil && t.WebFetch == nil && t.ImageGen == nil {
 		return nil
 	}
 	c := *t
@@ -2697,20 +2808,47 @@ type WebSearchToolUsage struct {
 	NumRequests int `json:"num_requests"`
 }
 
+// WebFetchToolUsage counts web fetch calls, in the shape web search uses.
+type WebFetchToolUsage = WebSearchToolUsage
+
+// addRequests returns the sum of two request counts as a new value; nil when both are nil.
+func addRequests(a, b *WebSearchToolUsage) *WebSearchToolUsage {
+	if a == nil && b == nil {
+		return nil
+	}
+	sum := &WebSearchToolUsage{}
+	for _, u := range [2]*WebSearchToolUsage{a, b} {
+		if u != nil {
+			sum.NumRequests += u.NumRequests
+		}
+	}
+	return sum
+}
+
+// cloneRequests returns an owned copy of a request count.
+func cloneRequests(u *WebSearchToolUsage) *WebSearchToolUsage {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	return &c
+}
+
 // Add returns the per-tool sum of t and o; nil when both are nil.
 func (t *ToolUsage) Add(o *ToolUsage) *ToolUsage {
 	if t == nil && o == nil {
 		return nil
 	}
-	sum := &ToolUsage{}
-	if t != nil && t.WebSearch != nil {
-		sum.WebSearch = &WebSearchToolUsage{NumRequests: t.WebSearch.NumRequests}
+	var tu, ou ToolUsage
+	if t != nil {
+		tu = *t
 	}
-	if o != nil && o.WebSearch != nil {
-		if sum.WebSearch == nil {
-			sum.WebSearch = &WebSearchToolUsage{}
-		}
-		sum.WebSearch.NumRequests += o.WebSearch.NumRequests
+	if o != nil {
+		ou = *o
+	}
+	sum := &ToolUsage{
+		WebSearch: addRequests(tu.WebSearch, ou.WebSearch),
+		WebFetch:  addRequests(tu.WebFetch, ou.WebFetch),
 	}
 	for _, u := range []*ToolUsage{t, o} {
 		if u == nil {
@@ -2736,10 +2874,8 @@ func (t *ToolUsage) DeepCopy() *ToolUsage {
 		return nil
 	}
 	c := *t
-	if t.WebSearch != nil {
-		ws := *t.WebSearch
-		c.WebSearch = &ws
-	}
+	c.WebSearch = cloneRequests(t.WebSearch)
+	c.WebFetch = cloneRequests(t.WebFetch)
 	c.ImageGen = t.ImageGen.deepCopy()
 	c.ContainerSessions = maps.Clone(t.ContainerSessions)
 	return &c

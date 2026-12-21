@@ -3,6 +3,7 @@ package anthropic
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -59,16 +60,23 @@ func convertFunctionToolToAnthropic(tool schemas.ChatTool) (AnthropicTool, error
 	}
 
 	// Convert function parameters to input_schema. Anthropic rejects a custom
-	// tool without input_schema, and requires `"type":"object"` at its root.
-	// Every schema is carried with every key it has, including a root without
-	// `type`: a root oneOf/anyOf/allOf is rewritten into an object schema by
-	// NormalizeAnthropicToolInputSchema, and any other typeless root (a bare
-	// `properties`, `description` or `$ref` object, a raw `{}`) gets
-	// `"type":"object"` from withAnthropicObjectRootType. Neither step, nor
-	// Normalized, writes through its input, so the deep copy here is not what
-	// keeps the caller's parameters unmutated.
-	if tool.Function.Parameters != nil {
-		anthropicTool.InputSchema = schemas.DeepCopyToolFunctionParameters(tool.Function.Parameters)
+	// tool without input_schema, and requires `"type":"object"` at its root: a
+	// parameterless tool (no parameters) still sends one, as the Responses
+	// converter does. Every other schema is carried with every key it has,
+	// including a root without `type`: a root oneOf/anyOf/allOf is rewritten
+	// into an object schema by NormalizeAnthropicToolInputSchema, and any other
+	// typeless root (a bare `properties`, `description` or `$ref` object, a raw
+	// `{}`) gets `"type":"object"` from withAnthropicObjectRootType. Neither
+	// step, nor Normalized, writes through its input, so the deep copy here is
+	// not what keeps the caller's parameters unmutated.
+	switch params := tool.Function.Parameters; {
+	case params == nil:
+		anthropicTool.InputSchema = &schemas.ToolFunctionParameters{
+			Type:       "object",
+			Properties: &schemas.OrderedMap{},
+		}
+	default:
+		anthropicTool.InputSchema = schemas.DeepCopyToolFunctionParameters(params)
 	}
 
 	if anthropicTool.InputSchema != nil {
@@ -152,22 +160,14 @@ func convertServerToolToAnthropic(tool schemas.ChatTool, caps schemas.ModelCaps,
 	// Normalize computer-use family (computer / text_editor / bash) to the
 	// canonical {type, name} pair for the model's generation. Keeps callers
 	// from having to memorize Anthropic's per-generation tool naming matrix.
-	if baseTool := computerUseBaseTool(typeStr); baseTool != "" {
-		generation := ComputerUseGeneration(caps)
-		if baseTool == "text_editor" {
-			generation = TextEditorGeneration(caps)
-		}
-		if wantType, wantName := NormalizedToolSpec(generation, baseTool); wantType != "" {
-			typeStr = wantType
-			if toolName == "" || toolName != wantName {
-				toolName = wantName
-			}
-			// A toolset is named by its type alone, so it is the one entry that
-			// legitimately carries no name and must skip the guard below.
-			if wantName == "" {
-				atype := AnthropicToolType(typeStr)
-				return AnthropicTool{Type: &atype, CacheControl: tool.CacheControl}, true
-			}
+	if wantType, wantName := normalizedComputerUseSpec(caps, typeStr); wantType != "" {
+		typeStr = wantType
+		toolName = wantName
+		// A toolset is named by its type alone, so it is the one entry that
+		// legitimately carries no name and must skip the guard below.
+		if wantName == "" {
+			atype := AnthropicToolType(typeStr)
+			return AnthropicTool{Type: &atype, CacheControl: tool.CacheControl}, true
 		}
 	}
 	if toolName == "" {
@@ -357,6 +357,22 @@ func decodeThinkingExtraParam(value interface{}) (AnthropicThinking, bool) {
 	return thinking, true
 }
 
+// chatInputHasCitations reports whether an input file block has citations enabled.
+func chatInputHasCitations(input []schemas.ChatMessage) bool {
+	for _, message := range input {
+		if message.Content == nil {
+			continue
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == schemas.ChatContentBlockTypeFile &&
+				block.Citations != nil && block.Citations.Enabled != nil && *block.Citations.Enabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ToAnthropicChatRequest converts a Bifrost request to Anthropic format
 // This is the reverse of ConvertChatRequestToBifrost for provider-side usage
 func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) (*AnthropicMessageRequest, error) {
@@ -371,31 +387,42 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	}
 
 	messages := providerUtils.ChatBreakpointsAsCacheControl(bifrostReq.Input, bifrostReq.Params, AnthropicMaxCacheBreakpoints)
-	if ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
-		trimmed := len(messages)
-		for trimmed > 0 && messages[trimmed-1].Role == schemas.ChatMessageRoleAssistant {
-			trimmed--
-		}
-		messages = messages[:trimmed]
-	}
 
+	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
+	familyProvider := schemas.FamilyProvider(baseProvider, bifrostReq.Provider)
 	anthropicReq := &AnthropicMessageRequest{
 		Model:     bifrostReq.Model,
-		MaxTokens: providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, AnthropicDefaultMaxTokens),
+		MaxTokens: providerUtils.GetMaxOutputTokensOrDefault(familyProvider, bifrostReq.Model, AnthropicDefaultMaxTokens),
 	}
 
 	// capModel is the canonical model string used only for capability/version
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	// A custom provider resolves to the built-in provider it wraps, so its datasheet row
 	// applies here as it already does in the request builder's re-strip.
-	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
+	if !caps.SupportsAssistantPrefill(ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) != false) {
+		trimmed := len(messages)
+		for trimmed > 0 && messages[trimmed-1].Role == schemas.ChatMessageRoleAssistant {
+			trimmed--
+		}
+		if trimmed < len(messages) {
+			schemas.AddAdaptation(ctx, schemas.AdaptationPrefill)
+		}
+		messages = messages[:trimmed]
+	}
 	// Fable 5.1+ rejects tool_choice "any"/"tool" outright, so every forced
 	// choice below — the caller's and the synthetic structured-output pin — is
 	// dropped and the model answers under the default "auto".
 	forcedToolChoiceSupported := caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(capModel))
 
+	// No output cap from the caller: max_tokens is the model's default ceiling.
+	if bifrostReq.Params == nil || bifrostReq.Params.MaxCompletionTokens == nil {
+		schemas.AddAdaptation(ctx, schemas.AdaptationMaxTokens)
+	}
+
 	// Convert parameters
 	if bifrostReq.Params != nil {
+		noteIgnored(ctx, bifrostReq.Params, IgnoredChatParams)
 		anthropicReq.ExtraParams = bifrostReq.Params.ExtraParams
 		if safeguards, exists := anthropicReq.ExtraParams["safeguards"]; exists {
 			// Copy before consuming the key: the input may be reused for a fallback.
@@ -456,11 +483,15 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 
 		if bifrostReq.Params.MaxCompletionTokens != nil {
 			anthropicReq.MaxTokens = clampToModelOutputCeiling(caps, *bifrostReq.Params.MaxCompletionTokens)
+			if anthropicReq.MaxTokens != *bifrostReq.Params.MaxCompletionTokens {
+				schemas.AddAdaptation(ctx, schemas.AdaptationMaxTokens)
+			}
 		}
 
 		// Opus 4.7+ and the Fable/Mythos family reject temperature, top_p, and
 		// top_k with a 400 error.
-		if !caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model())) {
+		adaptiveOnly := caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model()))
+		if !adaptiveOnly {
 			// Anthropic doesn't allow both temperature and top_p to be specified.
 			// If both are present, prefer temperature (more commonly used).
 			if bifrostReq.Params.Temperature != nil {
@@ -469,18 +500,26 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				anthropicReq.TopP = bifrostReq.Params.TopP
 			}
 		}
+		if (adaptiveOnly && (bifrostReq.Params.Temperature != nil || bifrostReq.Params.TopP != nil)) ||
+			(bifrostReq.Params.Temperature != nil && bifrostReq.Params.TopP != nil) {
+			schemas.AddAdaptation(ctx, schemas.AdaptationSampling)
+		}
 		anthropicReq.StopSequences = bifrostReq.Params.Stop
 
 		// TopK — prefer the promoted neutral field; fall back to ExtraParams.
 		// Opus 4.7+ and the Fable/Mythos family reject top_k with a 400 error.
 		if bifrostReq.Params.TopK != nil {
-			if !caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model())) {
+			if !adaptiveOnly {
 				anthropicReq.TopK = bifrostReq.Params.TopK
+			} else {
+				schemas.AddAdaptation(ctx, schemas.AdaptationTopK)
 			}
 		} else if topK, ok := schemas.SafeExtractIntPointer(bifrostReq.Params.ExtraParams["top_k"]); ok {
 			delete(anthropicReq.ExtraParams, "top_k")
-			if !caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model())) {
+			if !adaptiveOnly {
 				anthropicReq.TopK = topK
+			} else {
+				schemas.AddAdaptation(ctx, schemas.AdaptationTopK)
 			}
 		}
 
@@ -549,9 +588,17 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			anthropicReq.Container = c
 		}
 
-		// Top-level CacheControl on the request.
+		// Top-level CacheControl on the request. The Anthropic ingress parks its
+		// request-level cache_control in ExtraParams (ToBifrostResponsesRequest),
+		// which the Responses→Chat fallback copies as is: read it there when the
+		// neutral field is unset, and consume it on a copy (the map is shared
+		// with the caller's request and its fallbacks).
 		if bifrostReq.Params.CacheControl != nil {
 			anthropicReq.CacheControl = bifrostReq.Params.CacheControl
+		} else if cc := extraParamsCacheControl(anthropicReq.ExtraParams); cc != nil {
+			anthropicReq.CacheControl = cc
+			anthropicReq.ExtraParams = maps.Clone(anthropicReq.ExtraParams)
+			delete(anthropicReq.ExtraParams, "cache_control")
 		}
 
 		// Diagnostics — cache diagnostics opt-in (Anthropic API only). Promote
@@ -650,34 +697,36 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			anthropicReq.MCPServers = servers
 		}
 		if bifrostReq.Params.ResponseFormat != nil {
-			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format) unless the key opts in, so convert to a tool instead.
-			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) && !native {
+			// Anthropic rejects forced tool_choice when extended thinking is active.
+			var maxTokens *int
+			var effort *string
+			if reasoningParams != nil {
+				maxTokens, effort = reasoningParams.MaxTokens, reasoningParams.Effort
+			}
+			thinkingEnabled := promotedThinking != nil || thinkingActive(ctx, maxTokens, effort, bifrostReq.Params.ExtraParams)
+			unforceable := thinkingEnabled || !forcedToolChoiceSupported
+			// Only Vertex's native choice is guarded: the other providers keep sending the format
+			// beside citations as they always have.
+			citations := familyProvider == schemas.Vertex && chatInputHasCitations(bifrostReq.Input)
+			optedIn := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
+			switch routeStructuredOutput(familyProvider, caps, optedIn, unforceable, citations) {
+			case structuredOutputStandIn:
 				responseFormatTool := convertChatResponseFormatToTool(ctx, bifrostReq.Params)
 				if responseFormatTool != nil {
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
-					// Anthropic rejects forced tool_choice when extended thinking is active.
-					// Skip forcing tool_choice in that case; the model may still call the tool.
-					thinkingEnabled := (reasoningParams != nil &&
-						(reasoningParams.MaxTokens != nil ||
-							(reasoningParams.Effort != nil && *reasoningParams.Effort != "none"))) ||
-						promotedThinking != nil
-					if !thinkingEnabled && forcedToolChoiceSupported {
+					// Unforced, the model may still call the tool.
+					if !unforceable {
 						anthropicReq.ToolChoice = &AnthropicToolChoice{
 							Type: "tool",
 							Name: responseFormatTool.Name,
 						}
+					} else {
+						schemas.AddAdaptation(ctx, schemas.AdaptationToolChoice)
 					}
 				}
-			} else {
+			case structuredOutputNative:
 				// Use GA structured outputs (output_config.format) instead of beta (output_format)
-				outputFormat := convertChatResponseFormatToAnthropicOutputFormat(bifrostReq.Params.ResponseFormat)
-				if outputFormat != nil {
-					anthropicReq.OutputConfig = &AnthropicOutputConfig{
-						Format: outputFormat,
-					}
-				}
+				setFormatOnOutputConfig(anthropicReq, convertChatResponseFormatToAnthropicOutputFormat(bifrostReq.Params.ResponseFormat))
 			}
 		}
 
@@ -696,7 +745,10 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			// kept. The dropped set is discarded — "silent strip + continue"
 			// policy per user direction. See Bedrock's convertToolConfig for
 			// the direct-Bedrock-path equivalent.
-			filtered, _ := ValidateChatToolsForProvider(bifrostReq.Params.Tools, caps)
+			filtered, dropped := ValidateChatToolsForProvider(bifrostReq.Params.Tools, caps)
+			if len(dropped) > 0 {
+				addRemoved(ctx, FeatureServerTool)
+			}
 			// Chat has no OpenAI counterpart for allowed_callers, but the neutral
 			// ChatTool carries it, so a "programmatic" caller still has to be renamed
 			// to the request's code execution version (see the Responses path).
@@ -723,7 +775,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					continue
 				}
 				// Non-function tool: attempt server-tool reconstruction.
-				if converted, ok := convertServerToolToAnthropic(tool, caps, bifrostReq.Provider); ok {
+				if converted, ok := convertServerToolToAnthropic(tool, caps, familyProvider); ok {
 					converted.AllowedCallers = anthropicAllowedCallers(converted.AllowedCallers, programmaticCaller)
 					tools = append(tools, converted)
 				}
@@ -735,7 +787,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			}
 		}
 
-		forcedToolChoiceRejected := !forcedToolChoiceSupported && bifrostReq.Params.ToolChoice.IsForced()
+		forcedToolChoiceRejected := caps.DropForcedToolChoice(ctx, bifrostReq.Params.ToolChoice.IsForced())
 
 		// Convert tool choice
 		if bifrostReq.Params.ToolChoice != nil && !forcedToolChoiceRejected {
@@ -783,6 +835,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					}
 				case schemas.ChatToolChoiceTypeCustom:
 					toolChoice.Type = "auto"
+					schemas.AddAdaptation(ctx, schemas.AdaptationToolChoice)
 				default:
 					toolChoice.Type = "auto"
 				}
@@ -830,6 +883,9 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					// The output clamp can leave the caller's budget at or above max_tokens; refit it below.
 					if requested := bifrostReq.Params.MaxCompletionTokens; requested != nil && *requested > anthropicReq.MaxTokens {
 						if fitted, ok := fitThinkingBudget(&budgetTokens, reasoningParams.Effort, anthropicReq.MaxTokens); ok {
+							if fitted != budgetTokens {
+								schemas.AddAdaptation(ctx, schemas.AdaptationReasoning)
+							}
 							budgetTokens = fitted
 						}
 					}
@@ -1058,7 +1114,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					}
 
 					// Convert tool result content; images are sent as images.
-					if content := schemas.FlattenToolResultMedia(toolMsg.Content, schemas.IsImageBlock); content != nil {
+					if content := schemas.FlattenToolResultMedia(ctx, toolMsg.Content, schemas.IsImageBlock); content != nil {
 						if content.ContentStr != nil && *content.ContentStr != "" {
 							toolResult.Content = &AnthropicContent{ContentStr: content.ContentStr}
 						} else if content.ContentBlocks != nil {
@@ -1097,6 +1153,9 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 						}
 					}
 
+					if toolResult.CacheControl == nil {
+						toolResult.CacheControl = toolMsg.ChatToolMessage.CacheControl
+					}
 					toolResults = append(toolResults, toolResult)
 				}
 				i++
@@ -1119,31 +1178,11 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 
 			var content []AnthropicContentBlock
 
-			// First add reasoning details
-			if msg.ChatAssistantMessage != nil && msg.ChatAssistantMessage.ReasoningDetails != nil {
-				for _, reasoningDetail := range msg.ChatAssistantMessage.ReasoningDetails {
-					// reasoning.encrypted details carrying data hold an anthropic
-					// redacted_thinking payload; replay the block as-is so the API
-					// can decrypt it. Encrypted details without data (e.g. gemini
-					// thought signatures) keep the thinking-block mapping below.
-					if reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && reasoningDetail.Data != nil && *reasoningDetail.Data != "" {
-						content = append(content, AnthropicContentBlock{
-							Type: AnthropicContentBlockTypeRedactedThinking,
-							Data: reasoningDetail.Data,
-						})
-						continue
-					}
-					thinking := reasoningDetail.Text
-					// Omitted thinking streams as a signature delta with no text; send it back as Anthropic emitted it.
-					if thinking == nil && reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeText &&
-						reasoningDetail.Signature != nil && *reasoningDetail.Signature != "" {
-						thinking = new("")
-					}
-					content = append(content, AnthropicContentBlock{
-						Type:      AnthropicContentBlockTypeThinking,
-						Signature: reasoningDetail.Signature,
-						Thinking:  thinking,
-					})
+			// First the reasoning details and replayed provider blocks
+			if msg.ChatAssistantMessage != nil && (msg.ChatAssistantMessage.ReasoningDetails != nil || msg.ChatAssistantMessage.ProviderBlocks != nil) {
+				var err error
+				if content, err = appendAnthropicLeadingRun(content, i, msg.ChatAssistantMessage); err != nil {
+					return nil, err
 				}
 			}
 
@@ -1269,7 +1308,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// Strip request- and tool-level fields the target Anthropic-family
 	// provider does not support. Fail-closed tool validation stays in
 	// ValidateToolsForProvider; this is strip-silently for additive fields.
-	stripUnsupportedAnthropicFields(anthropicReq, bifrostReq.Provider, capModel)
+	stripUnsupportedAnthropicFields(ctx, anthropicReq, familyProvider, capModel)
 
 	// An opted-in request whose messages Claude rejects beside output_config.format is built
 	// again with the synthetic tool.
@@ -1281,7 +1320,7 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// Exceeding the provider's cache-checkpoint cap is a hard rejection, not a degradation, so
 	// trim the earliest markers rather than let the whole request fail. Runs last, after every
 	// converter branch (including the mid-conversation inline fallback) has contributed markers.
-	clampAnthropicCacheBreakpoints(anthropicReq)
+	clampAnthropicCacheBreakpoints(ctx, anthropicReq)
 
 	return anthropicReq, nil
 }
@@ -1324,10 +1363,14 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 	var annotations []schemas.ChatAssistantMessageAnnotation
 	seenAnnotations := make(map[anthropicAnnotationKey]struct{})
 	textOffset := 0
+	// shared indexes reasoning details and provider blocks together, in content order.
+	shared := 0
+	raw := rawAnswerContent{body: response.rawBody, n: len(response.Content)}
+	var providerBlocks []schemas.ChatProviderBlock
 
 	// Process content and tool calls
 	if response.Content != nil {
-		for _, c := range response.Content {
+		for i, c := range response.Content {
 			switch c.Type {
 			case AnthropicContentBlockTypeText:
 				if c.Text != nil {
@@ -1339,6 +1382,11 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 					textOffset += len(*c.Text)
 					if c.Citations != nil {
 						annotations = appendAnthropicWebSearchAnnotations(annotations, c.Citations.TextCitations, start, textOffset, seenAnnotations)
+						if hasProviderCitation(c.Citations.TextCitations) {
+							if block, ok := raw.result(i); ok {
+								annotations = appendRawProviderCitations(annotations, c.Citations.TextCitations, block, start, textOffset)
+							}
+						}
 					}
 				}
 			case AnthropicContentBlockTypeToolUse:
@@ -1386,11 +1434,12 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 				}
 			case AnthropicContentBlockTypeThinking:
 				reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
-					Index:     len(reasoningDetails),
+					Index:     shared,
 					Type:      schemas.BifrostReasoningDetailsTypeText,
 					Text:      c.Thinking,
 					Signature: c.Signature,
 				})
+				shared++
 				if c.Thinking != nil {
 					reasoningText += *c.Thinking + "\n"
 				}
@@ -1402,10 +1451,21 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 				// dropped from the latest assistant message.
 				if c.Data != nil && *c.Data != "" {
 					reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
-						Index: len(reasoningDetails),
+						Index: shared,
 						Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
 						Data:  c.Data,
 					})
+					shared++
+				}
+			default:
+				// The raw bytes, never a re-marshal of the typed block: members core does not
+				// declare would be lost.
+				if block, ok := raw.at(i); ok {
+					if providerBlocks == nil {
+						providerBlocks = make([]schemas.ChatProviderBlock, 0, len(response.Content)-i)
+					}
+					providerBlocks = append(providerBlocks, schemas.ChatProviderBlock{Index: shared, Provider: schemas.ProviderBlockAnthropic, Block: block})
+					shared++
 				}
 			}
 		}
@@ -1475,6 +1535,13 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 		assistantMessage.Annotations = annotations
 	}
 
+	if len(providerBlocks) > 0 {
+		if assistantMessage == nil {
+			assistantMessage = &schemas.ChatAssistantMessage{}
+		}
+		assistantMessage.ProviderBlocks = providerBlocks
+	}
+
 	// Create message
 	message := schemas.ChatMessage{
 		Role:                 schemas.ChatMessageRoleAssistant,
@@ -1539,8 +1606,8 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 			bifrostResponse.Usage.CompletionTokensDetails = &schemas.ChatCompletionTokensDetails{
 				NumSearchQueries: &n,
 			}
-			bifrostResponse.Usage.ToolUsage = &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: n}}
 		}
+		foldServerToolUsage(&bifrostResponse.Usage.ToolUsage, billable.ServerToolUse)
 		// Extended-thinking token count. Already a subset of OutputTokens (see
 		// AnthropicOutputTokensDetails), which matches the Bifrost invariant that
 		// ReasoningTokens <= CompletionTokens — so no folding is required here. An
@@ -1721,9 +1788,9 @@ type anthropicAnnotationKey struct {
 // them to out. Anthropic cites a whole text block, so every annotation spans
 // the block: [start, end) are byte offsets of that block in the chat content
 // string, the same unit the Gemini provider passes through for its grounding
-// segments. Other citation types (document char/page/block locations, search
-// results) have no url_citation equivalent and are skipped. Identical
-// (url, span) pairs already in seen are dropped.
+// segments. Identical (url, span) pairs already in seen are dropped. Other
+// citation types (document char/page/block locations, search results) have no
+// url_citation equivalent; providerCitationAnnotation carries them.
 func appendAnthropicWebSearchAnnotations(out []schemas.ChatAssistantMessageAnnotation, citations []AnthropicTextCitation, start, end int, seen map[anthropicAnnotationKey]struct{}) []schemas.ChatAssistantMessageAnnotation {
 	for _, citation := range citations {
 		if citation.Type != AnthropicCitationTypeWebSearchResultLocation || citation.URL == nil || *citation.URL == "" {
@@ -1783,6 +1850,13 @@ type AnthropicStreamState struct {
 	// content_block_start and citations_delta events) until content_block_stop,
 	// when the block's end offset is known.
 	pendingCitations map[int][]AnthropicTextCitation
+	// pendingCitationRaw keeps, per open text block, the raw object of each provider
+	// citation in citation order. Created on the stream's first provider citation.
+	pendingCitationRaw map[int][]json.RawMessage
+	providerBlockFold
+	// openShared is the open provider block's index in the counter reasoning details share
+	// with provider blocks.
+	openShared int
 }
 
 // NewAnthropicStreamState returns an initialised stream state for one streaming response.
@@ -1809,10 +1883,19 @@ func (state *AnthropicStreamState) reasoningDetailIndex(blockIndex int) int {
 }
 
 // ToBifrostChatCompletionStream converts an Anthropic stream event to a Bifrost Chat Completion Stream response
+// A caller here has no event bytes, so a block with no chat arm cannot be carried verbatim;
+// HandleAnthropicChatCompletionStreaming passes them.
 func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.BifrostContext, structuredOutputToolName string, state *AnthropicStreamState) (*schemas.BifrostChatResponse, *schemas.BifrostError, bool) {
+	return chunk.toBifrostChatCompletionStream(ctx, structuredOutputToolName, state, nil)
+}
+
+// toBifrostChatCompletionStream is ToBifrostChatCompletionStream with the event's undecoded
+// bytes, which provider blocks and provider citations are copied from.
+func (chunk *AnthropicStreamEvent) toBifrostChatCompletionStream(ctx *schemas.BifrostContext, structuredOutputToolName string, state *AnthropicStreamState, eventData []byte) (*schemas.BifrostChatResponse, *schemas.BifrostError, bool) {
 	if state == nil {
 		state = NewAnthropicStreamState()
 	}
+	state.eventData = eventData
 	if state.contentBlockToToolCallIdx == nil {
 		state.contentBlockToToolCallIdx = make(map[int]int)
 	}
@@ -1824,6 +1907,10 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 	}
 	if state.pendingCitations == nil {
 		state.pendingCitations = make(map[int][]AnthropicTextCitation)
+	}
+
+	if resp, handled := state.providerBlockEvent(chunk); handled {
+		return resp, nil, false
 	}
 
 	switch chunk.Type {
@@ -1902,6 +1989,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 				state.textBlockStart[*chunk.Index] = state.contentLen
 				if chunk.ContentBlock.Citations != nil && len(chunk.ContentBlock.Citations.TextCitations) > 0 {
 					state.pendingCitations[*chunk.Index] = append(state.pendingCitations[*chunk.Index], chunk.ContentBlock.Citations.TextCitations...)
+					state.keepProviderCitations(*chunk.Index, chunk.ContentBlock.Citations.TextCitations)
 				}
 				return nil, nil, false
 
@@ -2026,6 +2114,9 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 						state.textBlockStart[*chunk.Index] = state.contentLen
 					}
 					state.pendingCitations[*chunk.Index] = append(state.pendingCitations[*chunk.Index], *chunk.Delta.Citation)
+					if isProviderCitation(*chunk.Delta.Citation) {
+						state.keepDeltaProviderCitation(*chunk.Index)
+					}
 				}
 				return nil, nil, false
 
@@ -2098,9 +2189,17 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 			// spanning the block's bytes in the content string.
 			if blockStart, isTextBlock := state.textBlockStart[*chunk.Index]; isTextBlock {
 				citations := state.pendingCitations[*chunk.Index]
+				rawCitations := state.pendingCitationRaw[*chunk.Index]
 				delete(state.textBlockStart, *chunk.Index)
 				delete(state.pendingCitations, *chunk.Index)
+				delete(state.pendingCitationRaw, *chunk.Index)
 				annotations := appendAnthropicWebSearchAnnotations(nil, citations, blockStart, state.contentLen, make(map[anthropicAnnotationKey]struct{}))
+				if len(rawCitations) > 0 {
+					span := &[2]int{blockStart, state.contentLen}
+					for _, raw := range rawCitations {
+						annotations = append(annotations, providerCitationAnnotation(span, raw))
+					}
+				}
 				if len(annotations) == 0 {
 					return nil, nil, false
 				}
@@ -2434,4 +2533,29 @@ func countFunctionTools(tools []AnthropicTool) int {
 		}
 	}
 	return n
+}
+
+// extraParamsCacheControl is the request-level cache_control a caller left in
+// ExtraParams: typed from the Anthropic ingress, decoded from anywhere else.
+// nil when absent or unparseable.
+func extraParamsCacheControl(extra map[string]interface{}) *schemas.CacheControl {
+	raw, ok := extra["cache_control"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *schemas.CacheControl:
+		return v
+	case schemas.CacheControl:
+		return &v
+	}
+	data, err := providerUtils.MarshalSorted(raw)
+	if err != nil {
+		return nil
+	}
+	var cc schemas.CacheControl
+	if sonic.Unmarshal(data, &cc) != nil || cc.Type == "" {
+		return nil
+	}
+	return &cc
 }

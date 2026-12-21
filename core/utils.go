@@ -310,6 +310,7 @@ func fallbackAttemptOf(fallback schemas.Fallback, err *schemas.BifrostError) sch
 	}
 	if err.Error != nil {
 		attempt.Message = err.Error.Message
+		attempt.Cause = err.Error.Error
 		if attempt.Message == "" && err.Error.Error != nil {
 			attempt.Message = err.Error.Error.Error()
 		}
@@ -486,6 +487,10 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// inherit it. Cleared here, not when the invoke method returns, because the
 	// in-flight stream still reads it asynchronously (#6825).
 	ctx.ClearValue(schemas.BifrostContextKeySSEReaderFactory)
+	// What one attempt's request builder removed and adapted describes that attempt's
+	// request only; the next provider's builder records its own.
+	ctx.ClearValue(schemas.BifrostContextKeyRemovedFeatures)
+	schemas.ResetAdaptations(ctx)
 }
 
 // restoreProviderResponseHeaders puts headers, the primary attempt's provider response headers,
@@ -575,6 +580,7 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	// Body transport.
 	ctx.ClearValue(schemas.BifrostContextKeyUseRawRequestBody)
 	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
+	ctx.ClearValue(schemas.BifrostContextKeyRequestBodyRewriter)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawRequest)
 	ctx.ClearValue(schemas.BifrostContextKeySendBackRawResponse)
 	ctx.ClearValue(schemas.BifrostContextKeyPassthroughOverridesPresent)
@@ -592,6 +598,10 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsAPI)
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsLocation)
 	ctx.ClearValue(schemas.BifrostContextKeyInteractionsProject)
+	// The caller's client betas and its request's removed and adapted sets.
+	ctx.ClearValue(schemas.BifrostContextKeyClientAnthropicBeta)
+	ctx.ClearValue(schemas.BifrostContextKeyRemovedFeatures)
+	ctx.ClearValue(schemas.BifrostContextKeyAdaptations)
 }
 
 // PrepareContextForInternalRequest marks ctx as an internal sub-request issued
@@ -676,7 +686,7 @@ func isFileRequestType(reqType schemas.RequestType) bool {
 func isKeyScopedLookupRequest(br *schemas.BifrostRequest) bool {
 	switch br.RequestType {
 	case schemas.ContainerFileCreateRequest,
-		schemas.VideoRetrieveRequest, schemas.VideoDownloadRequest, schemas.VideoDeleteRequest, schemas.VideoRemixRequest:
+		schemas.VideoRetrieveRequest, schemas.VideoDownloadRequest, schemas.VideoDownloadStreamRequest, schemas.VideoDeleteRequest, schemas.VideoRemixRequest:
 		return true
 	case schemas.VideoEditRequest:
 		return br.VideoEditRequest != nil && br.VideoEditRequest.Input != nil && br.VideoEditRequest.Input.Video.ID != ""
@@ -705,7 +715,7 @@ func isContainerRequestType(reqType schemas.RequestType) bool {
 // the source is uploaded and omits it when the source is an existing video ID — belongs here too.
 func isModellessVideoRequestType(reqType schemas.RequestType) bool {
 	switch reqType {
-	case schemas.VideoRetrieveRequest, schemas.VideoDownloadRequest, schemas.VideoListRequest,
+	case schemas.VideoRetrieveRequest, schemas.VideoDownloadRequest, schemas.VideoDownloadStreamRequest, schemas.VideoListRequest,
 		schemas.VideoDeleteRequest, schemas.VideoRemixRequest, schemas.VideoEditRequest:
 		return true
 	default:

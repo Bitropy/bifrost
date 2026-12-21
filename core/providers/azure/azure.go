@@ -482,6 +482,7 @@ func (provider *AzureProvider) ChatCompletionStream(ctx *schemas.BifrostContext,
 			Provider:                  schemas.Azure,
 			Model:                     request.Model,
 			IsStreaming:               true,
+			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		})
@@ -583,7 +584,7 @@ func (provider *AzureProvider) Responses(ctx *schemas.BifrostContext, key schema
 	// route caps output at 4096 tokens regardless of max_output_tokens (#6782).
 	// A silent or missing row keeps the Responses route, like Bedrock Mantle.
 	canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
-	if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
+	if !schemas.AzureServesResponses(provider.GetProviderKey(), canonicalModel) {
 		chatResponse, bifrostErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if bifrostErr != nil {
 			return nil, bifrostErr
@@ -637,6 +638,7 @@ func (provider *AzureProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 			Model:                     request.Model,
 			IsStreaming:               true,
 			ValidateTools:             true,
+			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		})
@@ -667,7 +669,7 @@ func (provider *AzureProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 		// Same datasheet gate as Responses; the shared chat streaming handler
 		// re-assembles Responses events from the chat chunks when this flag is set.
 		canonicalModel := schemas.ResolveCanonicalModel(ctx, request.Model)
-		if !schemas.ResolveModelCaps(provider.GetProviderKey(), canonicalModel).SupportsResponsesEndpoint(true) {
+		if !schemas.AzureServesResponses(provider.GetProviderKey(), canonicalModel) {
 			ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 			return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
 		}
@@ -3779,20 +3781,55 @@ func (provider *AzureProvider) ContainerFileDelete(ctx *schemas.BifrostContext, 
 // (schemas.PassthroughBodySourceSender), so Bifrost does not read a multipart upload into memory first.
 func (provider *AzureProvider) SendsPassthroughBodySource() {}
 
+// StreamedPassthroughSupport declares which streamed passthrough bodies Passthrough honours.
+func (provider *AzureProvider) StreamedPassthroughSupport() (requestBody, responseBody bool) {
+	return true, true
+}
+
+// passthroughRoute returns the upstream URL and path of req. A ClaudeRoute request (Messages; core
+// refuses count-tokens, which Azure lacks) goes to the deployment's Anthropic Messages endpoint,
+// which takes no api-version and no client query.
+func (provider *AzureProvider) passthroughRoute(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostPassthroughRequest) (string, string, *schemas.BifrostError) {
+	path, rawQuery := req.Path, req.RawQuery
+	if req.ClaudeRoute != "" {
+		path, rawQuery = "/anthropic/v1/messages", ""
+	}
+	url, err := provider.buildPassthroughURL(ctx, key, path, rawQuery)
+	if err != nil {
+		return "", "", providerUtils.NewConfigurationError(fmt.Sprintf("failed to build passthrough URL: %s", err.Error()))
+	}
+	return url, path, nil
+}
+
+// setClaudeRouteHeaders sets anthropic-version (the client's, else the alias's or default) and the
+// betas Azure supports on a ClaudeRoute request, and returns the betas it dropped.
+func (provider *AzureProvider) setClaudeRouteHeaders(ctx *schemas.BifrostContext, fasthttpReq *fasthttp.Request, req *schemas.BifrostPassthroughRequest) []string {
+	// The client's anthropic-version, if any, is already on fasthttpReq from SafeHeaders.
+	if len(fasthttpReq.Header.Peek("anthropic-version")) == 0 {
+		fasthttpReq.Header.Set("anthropic-version", resolveAnthropicVersion(ctx))
+	}
+
+	kept, dropped := anthropic.ClaudeRouteBetas(ctx, req.SafeHeaders, provider.networkConfig.ExtraHeaders, schemas.Azure, provider.networkConfig.BetaHeaderOverrides)
+	if len(kept) > 0 {
+		fasthttpReq.Header.Set(anthropic.AnthropicBetaHeader, strings.Join(kept, ","))
+	} else {
+		fasthttpReq.Header.Del(anthropic.AnthropicBetaHeader)
+	}
+	return dropped
+}
+
 // Passthrough forwards a raw request to Azure's API without any transformation.
 func (provider *AzureProvider) Passthrough(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
-	url, err := provider.buildPassthroughURL(ctx, key, req.Path, req.RawQuery)
-	if err != nil {
-		return nil, providerUtils.NewConfigurationError(fmt.Sprintf("failed to build passthrough URL: %s", err.Error()))
+	url, path, urlErr := provider.passthroughRoute(ctx, key, req)
+	if urlErr != nil {
+		return nil, urlErr
 	}
 
 	fasthttpReq := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(resp)
 	defer fasthttp.ReleaseRequest(fasthttpReq)
 
 	fasthttpReq.Header.SetMethod(req.Method)
@@ -3804,18 +3841,33 @@ func (provider *AzureProvider) Passthrough(
 		fasthttpReq.Header.Set(k, v)
 	}
 
-	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, schemas.IsAnthropicModelFamily(ctx, req.Model))
+	isAnthropic := req.ClaudeRoute != "" || schemas.IsAnthropicModelFamily(ctx, req.Model)
+	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, isAnthropic)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
 	for k, v := range authHeaders {
 		fasthttpReq.Header.Set(k, v)
 	}
+	var droppedBetas []string
+	if req.ClaudeRoute != "" {
+		droppedBetas = provider.setClaudeRouteHeaders(ctx, fasthttpReq, req)
+	}
 
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
 
+	if req.StreamResponseBody {
+		streamed, bifrostErr := providerUtils.DoPassthroughStreamResponse(ctx, provider.streamingClient, fasthttpReq, path, provider.networkConfig.StreamIdleTimeoutInSeconds)
+		if streamed != nil {
+			streamed.DroppedBetas = droppedBetas
+		}
+		return streamed, bifrostErr
+	}
+
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, fasthttpReq, resp)
 	defer wait()
 	if bifrostErr != nil {
@@ -3832,7 +3884,7 @@ func (provider *AzureProvider) Passthrough(
 
 	var passthroughUsage *schemas.BifrostPassthroughUsage
 	if resp.StatusCode() >= 200 && resp.StatusCode() < 300 {
-		passthroughUsage = extractAzurePassthroughUsage(req.Method, req.Path, providerUtils.PassthroughUsageRequestBody(req), body, req.Model)
+		passthroughUsage = extractAzurePassthroughUsage(isAnthropic, req.Method, path, providerUtils.PassthroughUsageRequestBody(req), body)
 	}
 
 	bifrostResponse := &schemas.BifrostPassthroughResponse{
@@ -3842,9 +3894,10 @@ func (provider *AzureProvider) Passthrough(
 		ExtraFields: schemas.BifrostResponseExtraFields{
 			Latency:                 latency.Milliseconds(),
 			ProviderResponseHeaders: headers,
-			PassthroughPath:         req.Path,
+			PassthroughPath:         path,
 		},
 		PassthroughUsage: passthroughUsage,
+		DroppedBetas:     droppedBetas,
 	}
 
 	return bifrostResponse, nil
@@ -3859,9 +3912,9 @@ func (provider *AzureProvider) PassthroughStream(
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	url, err := provider.buildPassthroughURL(ctx, key, req.Path, req.RawQuery)
-	if err != nil {
-		return nil, providerUtils.NewConfigurationError(fmt.Sprintf("failed to build passthrough URL: %s", err.Error()))
+	url, path, urlErr := provider.passthroughRoute(ctx, key, req)
+	if urlErr != nil {
+		return nil, urlErr
 	}
 
 	fasthttpReq := fasthttp.AcquireRequest()
@@ -3880,12 +3933,17 @@ func (provider *AzureProvider) PassthroughStream(
 
 	fasthttpReq.Header.Set("Connection", "close")
 
-	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, schemas.IsAnthropicModelFamily(ctx, req.Model))
+	isAnthropic := req.ClaudeRoute != "" || schemas.IsAnthropicModelFamily(ctx, req.Model)
+	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, isAnthropic)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
 	for k, v := range authHeaders {
 		fasthttpReq.Header.Set(k, v)
+	}
+	var droppedBetas []string
+	if req.ClaudeRoute != "" {
+		droppedBetas = provider.setClaudeRouteHeaders(ctx, fasthttpReq, req)
 	}
 
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
@@ -3897,7 +3955,7 @@ func (provider *AzureProvider) PassthroughStream(
 
 	startTime := time.Now()
 
-	err = providerUtils.DoStreamingRequest(ctx, activeClient, fasthttpReq, resp)
+	err := providerUtils.DoStreamingRequest(ctx, activeClient, fasthttpReq, resp)
 	latency := time.Since(startTime)
 	if err != nil {
 		providerUtils.ReleaseStreamingResponse(ctx, resp)
@@ -3932,7 +3990,7 @@ func (provider *AzureProvider) PassthroughStream(
 
 	usageRequestBody := providerUtils.PassthroughUsageRequestBody(req)
 	var anthropicUsage *anthropic.AnthropicPassthroughStreamUsage
-	if schemas.IsAnthropicModelFamily(ctx, req.Model) {
+	if isAnthropic {
 		anthropicUsage = &anthropic.AnthropicPassthroughStreamUsage{RequestBody: req.Body}
 	}
 	return providerUtils.StreamPassthrough(
@@ -3940,11 +3998,12 @@ func (provider *AzureProvider) PassthroughStream(
 		providerUtils.PassthroughStreamParams{
 			StatusCode:       resp.StatusCode(),
 			Headers:          headers,
-			Path:             req.Path,
+			Path:             path,
 			RawRequest:       req.Body,
 			CancellationBody: providerUtils.PassthroughJSONBody(fasthttpReq, req.Body),
 			StartTime:        startTime,
 			Logger:           provider.logger,
+			DroppedBetas:     droppedBetas,
 			HasUsage: func(event []byte) bool {
 				if anthropicUsage != nil {
 					return anthropic.HasAnthropicPassthroughUsage(event)
@@ -3955,7 +4014,7 @@ func (provider *AzureProvider) PassthroughStream(
 				if anthropicUsage != nil {
 					return anthropicUsage.ObserveEvent(event)
 				}
-				return openai.ExtractOpenAIPassthroughUsage(req.Method, req.Path, usageRequestBody, event)
+				return openai.ExtractOpenAIPassthroughUsage(req.Method, path, usageRequestBody, event)
 			},
 		},
 	), nil
@@ -4010,8 +4069,8 @@ func (provider *AzureProvider) buildPassthroughURL(ctx *schemas.BifrostContext, 
 // passthrough request targets. Azure serves both OpenAI and Azure-hosted Anthropic models,
 // so Anthropic routes (e.g. /messages) must use the Anthropic extractor — otherwise their
 // usage is dropped and budgets/logging stay wrong.
-func extractAzurePassthroughUsage(method, path string, reqBody, body []byte, model string) *schemas.BifrostPassthroughUsage {
-	if schemas.IsAnthropicModel(model) {
+func extractAzurePassthroughUsage(isAnthropic bool, method, path string, reqBody, body []byte) *schemas.BifrostPassthroughUsage {
+	if isAnthropic {
 		return anthropic.ExtractAnthropicPassthroughUsage(path, reqBody, body)
 	}
 	return openai.ExtractOpenAIPassthroughUsage(method, path, reqBody, body)

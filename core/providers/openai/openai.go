@@ -135,6 +135,8 @@ func (provider *OpenAIProvider) GetProviderKey() schemas.ModelProvider {
 }
 
 // buildRequestURL constructs the full request URL using the provider's configuration.
+// An id-addressed file or batch call passes its collection path and appends the id, so an
+// override such as "/files" serves it on a base that carries its own version segment.
 func (provider *OpenAIProvider) buildRequestURL(ctx *schemas.BifrostContext, defaultPath string, requestType schemas.RequestType) string {
 	path, isCompleteURL := providerUtils.GetRequestPath(ctx, defaultPath, provider.customProviderConfig, requestType)
 	if isCompleteURL {
@@ -1706,7 +1708,8 @@ func HandleOpenAIChatCompletionStreaming(
 				if readErr != io.EOF {
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading stream: %v", readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					// Bill what the stream consumed before the read failed.
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					return
 				}
 				if providerUtils.SSEEndedOnComment(sseReader) {
@@ -1733,6 +1736,8 @@ func HandleOpenAIChatCompletionStreaming(
 					if bifrostErr.Error != nil && bifrostErr.Error.Message != "" {
 						applyStreamErrorStatus(&bifrostErr)
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						// An in-stream error event: bill what the stream consumed before it.
+						providerUtils.AttachBilledUsageFromContext(ctx, &bifrostErr)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, &bifrostErr, jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
 						return
 					}
@@ -1910,6 +1915,9 @@ func HandleOpenAIChatCompletionStreaming(
 
 				if response.ServiceTier != nil {
 					serviceTier = response.ServiceTier
+					// Mirror the served tier onto the usage handle so a failed stream
+					// (cancel, timeout, error) bills the served tier's rate too.
+					usage.ServiceTier = response.ServiceTier
 				}
 
 				// Only usage observed once every choice has finished ends a wait_for_usage wait.
@@ -2391,6 +2399,26 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	)
 }
 
+// observeResponsesStreamUsage keeps a Responses stream's running usage handle
+// current from an event carrying the response object: its usage (cumulative,
+// so the latest wins) and its served service_tier. Events without a response
+// object leave the handle as it was.
+func observeResponsesStreamUsage(handle *schemas.BifrostLLMUsage, event *schemas.BifrostResponsesStreamResponse) {
+	if handle == nil || event == nil || event.Response == nil {
+		return
+	}
+	tier := handle.ServiceTier
+	if event.Response.ServiceTier != nil {
+		tier = event.Response.ServiceTier
+	}
+	if event.Response.Usage != nil {
+		if usage := event.Response.Usage.ToBifrostLLMUsage(); usage != nil {
+			*handle = *usage
+		}
+	}
+	handle.ServiceTier = tier
+}
+
 // HandleOpenAIResponsesStreaming handles streaming for OpenAI-compatible APIs.
 // This shared function reduces code duplication between providers that use the same SSE format.
 func HandleOpenAIResponsesStreaming(
@@ -2574,6 +2602,13 @@ func HandleOpenAIResponsesStreaming(
 
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
+		// Running usage handle so a failed stream (cancel, timeout, error event,
+		// read error) bills what the provider reported, at the served tier. The
+		// Responses wire reports both on the events carrying the response object
+		// (response.created / in_progress / failed / incomplete / completed).
+		billedUsage := &schemas.BifrostLLMUsage{}
+		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, billedUsage)
+
 		lastChunkTime := startTime
 		var backgroundToolContext *schemas.ResponsesToolContext
 		toolContextRead := false
@@ -2591,7 +2626,7 @@ func HandleOpenAIResponsesStreaming(
 				if readErr != io.EOF {
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading stream: %v", readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					// The read error is already reported; returning (rather than
 					// breaking) keeps the post-loop truncation check from reporting
 					// the same dead stream a second time.
@@ -2669,10 +2704,13 @@ func HandleOpenAIResponsesStreaming(
 				response.Response.Usage.PreserveTokenCountZeros(data, "response.usage.input_tokens", "response.usage.output_tokens")
 			}
 
+			observeResponsesStreamUsage(billedUsage, &response)
+
 			if response.Type == schemas.ResponsesStreamResponseTypeError {
 				bifrostErr := responsesStreamError(&response)
 
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
 				return
 			}
@@ -2682,6 +2720,7 @@ func HandleOpenAIResponsesStreaming(
 			if response.Type == schemas.ResponsesStreamResponseTypeFailed {
 				bifrostErr := responsesStreamError(&response)
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, []byte(jsonData), sendBackRawRequest, sendBackRawResponse, latency), responseChan, logger, postHookSpanFinalizer)
 				return
 			}
@@ -6697,7 +6736,7 @@ func (provider *OpenAIProvider) FileRetrieve(ctx *schemas.BifrostContext, keys [
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/files/" + escapedFileID)
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/files", schemas.FileRetrieveRequest) + "/" + escapedFileID)
 		req.Header.SetMethod(http.MethodGet)
 		req.Header.SetContentType("application/json")
 
@@ -6784,7 +6823,7 @@ func (provider *OpenAIProvider) FileDelete(ctx *schemas.BifrostContext, keys []s
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/files/" + escapedFileID)
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/files", schemas.FileDeleteRequest) + "/" + escapedFileID)
 		req.Header.SetMethod(http.MethodDelete)
 		req.Header.SetContentType("application/json")
 
@@ -6885,7 +6924,7 @@ func (provider *OpenAIProvider) FileContent(ctx *schemas.BifrostContext, keys []
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/files/" + escapedFileID + "/content")
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/files", schemas.FileContentRequest) + "/" + escapedFileID + "/content")
 		req.Header.SetMethod(http.MethodGet)
 
 		if key.Value.GetValue() != "" {
@@ -7325,7 +7364,7 @@ func (provider *OpenAIProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys 
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/batches/" + escapedBatchID)
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/batches", schemas.BatchRetrieveRequest) + "/" + escapedBatchID)
 		req.Header.SetMethod(http.MethodGet)
 		req.Header.SetContentType("application/json")
 
@@ -7410,7 +7449,7 @@ func (provider *OpenAIProvider) BatchCancel(ctx *schemas.BifrostContext, keys []
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/batches/" + escapedBatchID + "/cancel")
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/batches", schemas.BatchCancelRequest) + "/" + escapedBatchID + "/cancel")
 		req.Header.SetMethod(http.MethodPost)
 		req.Header.SetContentType("application/json")
 
@@ -7538,7 +7577,7 @@ func (provider *OpenAIProvider) BatchResults(ctx *schemas.BifrostContext, keys [
 
 		// Set headers
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-		req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/files/" + escapedOutputFileID + "/content")
+		req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/files", schemas.FileContentRequest) + "/" + escapedOutputFileID + "/content")
 		req.Header.SetMethod(http.MethodGet)
 
 		if key.Value.GetValue() != "" {
@@ -8756,6 +8795,11 @@ func (provider *OpenAIProvider) ContainerFileDelete(ctx *schemas.BifrostContext,
 // (schemas.PassthroughBodySourceSender), so Bifrost does not read a multipart upload into memory first.
 func (provider *OpenAIProvider) SendsPassthroughBodySource() {}
 
+// StreamedPassthroughSupport declares which streamed passthrough bodies Passthrough honours.
+func (provider *OpenAIProvider) StreamedPassthroughSupport() (requestBody, responseBody bool) {
+	return true, true
+}
+
 func (provider *OpenAIProvider) Passthrough(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
@@ -8775,8 +8819,6 @@ func (provider *OpenAIProvider) Passthrough(
 	}
 
 	fasthttpReq := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(resp)
 	defer fasthttp.ReleaseRequest(fasthttpReq)
 
 	fasthttpReq.Header.SetMethod(req.Method)
@@ -8797,6 +8839,12 @@ func (provider *OpenAIProvider) Passthrough(
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
 
+	if req.StreamResponseBody {
+		return providerUtils.DoPassthroughStreamResponse(ctx, provider.streamingClient, fasthttpReq, req.Path, provider.networkConfig.StreamIdleTimeoutInSeconds)
+	}
+
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, fasthttpReq, resp)
 	defer wait()
 	if bifrostErr != nil {

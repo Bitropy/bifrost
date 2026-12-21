@@ -463,6 +463,10 @@ type OpenAIChatRequest struct {
 	// (e.g. preserving cache_control for OpenRouter). Not serialized to wire.
 	Provider schemas.ModelProvider `json:"-"`
 
+	// reasoningObject is the client's reasoning object, sent as "reasoning" in
+	// place of reasoning_effort (carryReasoningObject).
+	reasoningObject *schemas.ChatReasoning
+
 	// Bifrost specific field (only parsed when converting from Provider -> Bifrost request)
 	Fallbacks   []string               `json:"fallbacks,omitempty"`
 	ExtraParams map[string]interface{} `json:"-"` // Optional: Extra parameters
@@ -504,12 +508,14 @@ type OpenAIChatAssistantMessage struct {
 	// ReasoningAlias and ReasoningDetails capture the other two spellings callers use to
 	// replay assistant reasoning: OpenRouter-style "reasoning" and "reasoning_details".
 	//
-	// ConvertBifrostMessagesToOpenAIMessages never populates them, so omitempty keeps them
-	// off the wire; the one exception is ToOpenAIChatRequest setting signed or encrypted
-	// ReasoningDetails for OpenRouter, which replays them upstream. Read them via ConvertOpenAIMessagesToBifrostMessages,
+	// ConvertBifrostMessagesToOpenAIMessages never populates them, so omitempty keeps
+	// them off the wire; ToOpenAIChatRequest sets ReasoningDetails for OpenRouter only
+	// (keepsReasoningDetails). Read them via ConvertOpenAIMessagesToBifrostMessages,
 	// which folds them into the Bifrost schema.
 	ReasoningAlias   *string                        `json:"reasoning,omitempty"`
 	ReasoningDetails []schemas.ChatReasoningDetails `json:"reasoning_details,omitempty"`
+	// ProviderBlocks is inbound-only for the same reason: no OpenAI-wire upstream reads it.
+	ProviderBlocks []schemas.ChatProviderBlock `json:"provider_blocks,omitempty"`
 
 	Annotations []schemas.ChatAssistantMessageAnnotation `json:"annotations,omitempty"`
 	ToolCalls   []schemas.ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`
@@ -530,7 +536,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	// and tools) when targeting OpenRouter. Everything else (citations,
 	// file types, Anthropic server tools, Anthropic-only tool flags) is still
 	// stripped — OpenRouter is otherwise an OpenAI-format endpoint.
-	keepCacheControl := req.Provider == schemas.OpenRouter
+	keepCacheControl := req.keepsCacheControl()
 	// Databricks needs a Gemini tool call's thoughtSignature replayed; no other target knows the field.
 	keepThoughtSignature := req.Provider == schemas.Databricks
 
@@ -563,7 +569,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 			if msg.OpenAIChatAssistantMessage != nil {
 				needsAnnotationStrip := false
 				for _, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
-					if annotation.URLCitation.Text != nil {
+					if annotationNeedsStrip(annotation) {
 						needsAnnotationStrip = true
 						break
 					}
@@ -578,11 +584,13 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 				if needsAnnotationStrip || needsToolCallStrip {
 					assistantCopy := *msg.OpenAIChatAssistantMessage
 					if needsAnnotationStrip {
-						assistantCopy.Annotations = make([]schemas.ChatAssistantMessageAnnotation, len(msg.OpenAIChatAssistantMessage.Annotations))
-						for j, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
-							annotationCopy := annotation
-							annotationCopy.URLCitation.Text = nil
-							assistantCopy.Annotations[j] = annotationCopy
+						assistantCopy.Annotations = make([]schemas.ChatAssistantMessageAnnotation, 0, len(msg.OpenAIChatAssistantMessage.Annotations))
+						for _, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
+							if annotation.Type == schemas.ChatAnnotationTypeProviderCitation {
+								continue
+							}
+							annotation.URLCitation.Text = nil
+							assistantCopy.Annotations = append(assistantCopy.Annotations, annotation)
 						}
 					}
 					if needsToolCallStrip {
@@ -718,7 +726,9 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 
 	// DO NOT set aux.Reasoning → it stays nil and is omitted via omitempty, and also due to double reference to the same json field.
 
-	if req.Reasoning != nil && req.Reasoning.Effort != nil {
+	if req.reasoningObject != nil {
+		aux.Reasoning = req.reasoningObject
+	} else if req.Reasoning != nil && req.Reasoning.Effort != nil {
 		aux.ReasoningEffort = req.Reasoning.Effort
 	}
 
@@ -893,6 +903,39 @@ func (r *OpenAIResponsesRequestInput) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return fmt.Errorf("openai responses request input is neither a string nor an array of responses messages")
+}
+
+// responsesCacheControlLost reports a cache_control marker MarshalJSON below strips
+// (the Responses wire carries none) that the breakpoint translation did not turn into a
+// prompt_cache_breakpoint. An item-level marker counts as carried once any of the
+// item's blocks holds a breakpoint, which is where the translation puts it. Allocation-free.
+func responsesCacheControlLost(messages []schemas.ResponsesMessage, tools []schemas.ResponsesTool) bool {
+	for i := range messages {
+		m := &messages[i]
+		var blocks []schemas.ResponsesMessageContentBlock
+		if m.Content != nil {
+			blocks = m.Content.ContentBlocks
+		}
+		carried := false
+		for _, set := range [2][]schemas.ResponsesMessageContentBlock{blocks, responsesToolOutputBlocks(m)} {
+			for j := range set {
+				if set[j].PromptCacheBreakpoint != nil {
+					carried = true
+				} else if set[j].CacheControl != nil {
+					return true
+				}
+			}
+		}
+		if m.CacheControl != nil && !carried {
+			return true
+		}
+	}
+	for i := range tools {
+		if tools[i].CacheControl != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // MarshalJSON implements custom JSON marshalling for OpenAIResponsesRequestInput
@@ -1276,6 +1319,138 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
+// keepsCacheControl: OpenRouter forwards Anthropic-style cache_control breakpoints to the
+// underlying model, so MarshalJSON keeps the block, tool-call and tool markers for it.
+func (req *OpenAIChatRequest) keepsCacheControl() bool {
+	return req.Provider == schemas.OpenRouter
+}
+
+// keepsReasoningObject: OpenRouter's unified reasoning parameter is an object of
+// enabled, effort and max_tokens, which it maps onto the underlying model.
+func (req *OpenAIChatRequest) keepsReasoningObject() bool {
+	return req.keepsCacheControl()
+}
+
+// carryReasoningObject sends the client's enabled, effort and max_tokens as the
+// reasoning object when it asked for more than an effort; an effort alone stays
+// reasoning_effort, which OpenRouter reads the same way.
+func (req *OpenAIChatRequest) carryReasoningObject(in *schemas.ChatReasoning) {
+	if in.Enabled == nil && in.MaxTokens == nil {
+		return
+	}
+	req.reasoningObject = &schemas.ChatReasoning{Enabled: in.Enabled, Effort: in.Effort, MaxTokens: in.MaxTokens}
+}
+
+// chatReasoningLost reports a member of the client's reasoning object req does
+// not send: display and type (Anthropic thinking fields) on every OpenAI wire;
+// off OpenRouter, max_tokens unless it became the effort, and enabled when no
+// effort is sent.
+func chatReasoningLost(in *schemas.ChatReasoning, req *OpenAIChatRequest) bool {
+	if in.Display != nil || in.Type != nil {
+		return true
+	}
+	if req.reasoningObject != nil || req.keepsReasoningObject() {
+		return false
+	}
+	sentEffort := req.Reasoning != nil && req.Reasoning.Effort != nil
+	return in.MaxTokens != nil && (in.Effort != nil || !sentEffort) ||
+		in.Enabled != nil && !sentEffort
+}
+
+// keepsReasoningDetails: OpenRouter takes replayed reasoning_details on an assistant
+// message and forwards them, signatures included, to the underlying model.
+func (req *OpenAIChatRequest) keepsReasoningDetails() bool {
+	return req.keepsCacheControl()
+}
+
+// carryReasoningDetails puts each input message's replayed reasoning details on its
+// wire message, whole, when one of them carries a signature or encrypted data. A message
+// whose details are all unsigned text adds nothing reasoning_content lacks and can become
+// an unsigned Claude thinking block, which Anthropic rejects, so it is not carried. out is
+// ConvertBifrostMessagesToOpenAIMessages(in): index-aligned, and its assistant structs are
+// its own, so the caller's input is never written. It reports a message left uncarried
+// whose details reasoning_content cannot hold (assistantReasoningLost).
+func carryReasoningDetails(out []OpenAIMessage, in []schemas.ChatMessage) (lost bool) {
+	for i := range in {
+		am := in[i].ChatAssistantMessage
+		if am == nil || len(am.ReasoningDetails) == 0 || out[i].OpenAIChatAssistantMessage == nil {
+			continue
+		}
+		if slices.ContainsFunc(am.ReasoningDetails, func(d schemas.ChatReasoningDetails) bool {
+			return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
+		}) {
+			out[i].OpenAIChatAssistantMessage.ReasoningDetails = am.ReasoningDetails
+		} else if assistantReasoningLost(am) {
+			lost = true
+		}
+	}
+	return lost
+}
+
+// reasoningDetailsLost reports a replayed reasoning detail the OpenAI wire cannot
+// carry: it has reasoning_content only, one text, so a signature, an encrypted token,
+// a summary or a second text is dropped. A single bare text is the one
+// reasoning_content already carries.
+func reasoningDetailsLost(msgs []schemas.ChatMessage) bool {
+	for i := range msgs {
+		if am := msgs[i].ChatAssistantMessage; am != nil && assistantReasoningLost(am) {
+			return true
+		}
+	}
+	return false
+}
+
+// assistantReasoningLost is reasoningDetailsLost for one assistant message.
+func assistantReasoningLost(am *schemas.ChatAssistantMessage) bool {
+	texts := 0
+	for _, d := range am.ReasoningDetails {
+		if d.Signature != nil && *d.Signature != "" || d.Data != nil || d.Summary != nil {
+			return true
+		}
+		if d.Text != nil && *d.Text != "" {
+			texts++
+		}
+	}
+	return texts > 1
+}
+
+// chatCacheControlLost reports a cache_control marker MarshalJSON will not carry:
+// without keepsCacheControl it strips every marker the breakpoint translation did not
+// turn into prompt_cache_breakpoint; a TextJoinOnWire content marshals as a string
+// without its markers; a tool result's marker has no chat field at all. Allocation-free.
+func chatCacheControlLost(req *OpenAIChatRequest) bool {
+	keep := req.keepsCacheControl()
+	for i := range req.Messages {
+		m := &req.Messages[i]
+		if m.ChatToolMessage != nil && m.ChatToolMessage.CacheControl != nil {
+			return true
+		}
+		if c := m.Content; c != nil {
+			for j := range c.ContentBlocks {
+				b := &c.ContentBlocks[j]
+				if b.CacheControl != nil && (c.TextJoinOnWire || !keep && b.PromptCacheBreakpoint == nil) {
+					return true
+				}
+			}
+		}
+		if a := m.OpenAIChatAssistantMessage; a != nil && !keep {
+			for j := range a.ToolCalls {
+				if a.ToolCalls[j].CacheControl != nil {
+					return true
+				}
+			}
+		}
+	}
+	if !keep {
+		for i := range req.ChatParameters.Tools {
+			if req.ChatParameters.Tools[i].CacheControl != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
@@ -1296,7 +1471,7 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThou
 	}
 	if msg.OpenAIChatAssistantMessage != nil {
 		for _, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
-			if annotation.URLCitation.Text != nil {
+			if annotationNeedsStrip(annotation) {
 				return true
 			}
 		}
@@ -1307,6 +1482,12 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThou
 		}
 	}
 	return false
+}
+
+// annotationNeedsStrip reports whether an annotation carries Bifrost-only data: the cited
+// text of a url_citation, or a whole provider_citation.
+func annotationNeedsStrip(annotation schemas.ChatAssistantMessageAnnotation) bool {
+	return annotation.URLCitation.Text != nil || annotation.Type == schemas.ChatAnnotationTypeProviderCitation
 }
 
 // Helper function to check if a responses message has any CacheControl fields or FileType in file blocks

@@ -158,6 +158,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 
 	// Canonical model for capability gating only; wire model is untouched.
 	capModel := NormalizeModelName(schemas.ResolveCanonicalModel(ctx, bifrostReq.Model))
+	familyProvider := schemas.ResolveFamilyProvider(ctx, bifrostReq.Provider)
 
 	// A client tool_search goes upstream as a function; see lowerGeminiClientToolSearch.
 	var requestTools []schemas.ResponsesTool
@@ -171,7 +172,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 
 	// Convert parameters to generation config
 	if bifrostReq.Params != nil {
-		geminiReq.GenerationConfig, err = geminiReq.convertParamsToGenerationConfigResponses(bifrostReq.Params, bifrostReq.Provider, capModel)
+		geminiReq.GenerationConfig, err = geminiReq.convertParamsToGenerationConfigResponses(bifrostReq.Params, familyProvider, capModel)
 		if err != nil {
 			return nil, err
 		}
@@ -180,8 +181,8 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 		// Handle tool-related parameters
 		if len(requestTools) > 0 {
 			// Flattened by default: see ToGeminiChatCompletionRequest.
-			flattenRoot := !schemas.ResolveModelCaps(bifrostReq.Provider, capModel).SupportsRootSchemaComposition(false)
-			geminiReq.Tools, err = convertResponsesToolsToGemini(requestTools, includeServerSideToolInvocations, bifrostReq.Provider, bifrostReq.Model, flattenRoot)
+			flattenRoot := !schemas.ResolveModelCaps(familyProvider, capModel).SupportsRootSchemaComposition(false)
+			geminiReq.Tools, err = convertResponsesToolsToGemini(requestTools, includeServerSideToolInvocations, familyProvider, bifrostReq.Model, flattenRoot)
 			if err != nil {
 				return nil, err
 			}
@@ -244,7 +245,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 
 	// Convert ResponsesInput messages to Gemini contents
 	if input != nil {
-		contents, systemInstruction, err := convertResponsesMessagesToGeminiContents(input, capModel, bifrostReq.Provider, allowedImageURLSchemes...)
+		contents, systemInstruction, err := convertResponsesMessagesToGeminiContents(ctx, input, capModel, familyProvider, allowedImageURLSchemes...)
 		if err != nil {
 			return nil, err
 		}
@@ -5779,7 +5780,7 @@ func inlineGeminiSystemReminder(msg *schemas.ResponsesMessage, allowedImageURLSc
 	return content, nil
 }
 
-func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessage, model string, provider schemas.ModelProvider, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
+func convertResponsesMessagesToGeminiContents(ctx *schemas.BifrostContext, messages []schemas.ResponsesMessage, model string, provider schemas.ModelProvider, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
 		allowedImageURLSchemes = defaultGeminiImageURLSchemes
 	}
@@ -6110,7 +6111,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 							}
 							if !supportsMultimodalToolOutput {
 								// Older models reject media here; name it instead.
-								if placeholder, isMedia := schemas.ResponsesToolResultMediaPlaceholder(block); isMedia {
+								if placeholder, isMedia := schemas.ResponsesToolResultMediaPlaceholder(ctx, block); isMedia {
 									textParts = append(textParts, placeholder)
 								}
 								continue

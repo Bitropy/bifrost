@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/bytedance/sonic/encoder"
 	"github.com/cespare/xxhash/v2"
 	ws "github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/network"
@@ -199,6 +200,10 @@ func ExtractReasoningItemID(payload string) (id *string, rest string, ok bool) {
 // This ensures deterministic JSON output for map[string]interface{} values,
 // which is critical for LLM prompt caching (e.g., Anthropic cache keying).
 var sortedAPI = sonic.Config{SortMapKeys: true}.Froze()
+
+// sortedAPIEncoderOptions are sortedAPI's encoder options, for encoding into a
+// caller's buffer (encoder.EncodeInto) with the same output as MarshalSorted.
+const sortedAPIEncoderOptions = encoder.SortMapKeys
 
 // MarshalSorted marshals v to JSON with map keys sorted alphabetically.
 func MarshalSorted(v interface{}) ([]byte, error) {
@@ -549,6 +554,18 @@ func DoStreamingRequest(ctx context.Context, client *fasthttp.Client, req *fasth
 	return err
 }
 
+// DoStreamingRequestFollowRedirects is DoStreamingRequest with fasthttp's DoRedirects, for
+// streamed downloads whose provider answers with redirects (Gemini's file download endpoint).
+// Same contract: returns at response headers, the final response's body is consumed lazily.
+func DoStreamingRequestFollowRedirects(ctx context.Context, client *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response, maxRedirects int) error {
+	unbind := bindRequestContext(req, ctx)
+	startTime := time.Now()
+	err := client.DoRedirects(req, resp, maxRedirects)
+	unbind()
+	schemas.AddUpstreamLatency(ctx, time.Since(startTime))
+	return err
+}
+
 // upstreamTimingBody wraps a response body so time blocked reading it counts as
 // upstream latency. net/http's client.Do returns at response headers; the body
 // still streams from the provider's socket, and an untimed io.ReadAll would
@@ -598,6 +615,9 @@ func DoHTTPRequest(client *http.Client, req *http.Request) (*http.Response, erro
 			}
 		}()
 		req = req.WithContext(attemptCtx)
+	}
+	if err := applyRequestBodyRewriterHTTP(req); err != nil {
+		return nil, err
 	}
 	startTime := time.Now()
 	resp, err := client.Do(req)
@@ -3600,6 +3620,18 @@ func NewBifrostBadRequestError(message string) *schemas.BifrostError {
 	}
 }
 
+// NewBifrostUnsupportedOnTargetError is the 400 a request builder answers a refusal with: code
+// unsupported_on_target, param the refused feature, and the typed refusal on ErrorField.Error so
+// the embedder finds it with errors.As.
+func NewBifrostUnsupportedOnTargetError(refusal *schemas.UnsupportedOnTargetError) *schemas.BifrostError {
+	bifrostErr := NewBifrostBadRequestError(refusal.Error())
+	code := schemas.ErrorCodeUnsupportedOnTarget
+	bifrostErr.Error.Code = &code
+	bifrostErr.Error.Param = refusal.Feature
+	bifrostErr.Error.Error = refusal
+	return bifrostErr
+}
+
 // invalidRequestError marks a converter failure as caller input rather than an internal
 // Bifrost fault. Converters return a plain error (see the note on ResolveChatFileURLs for
 // why), and CheckContextAndGetRequestBody wraps whatever comes back as
@@ -4267,7 +4299,7 @@ func RecoverStreamPanic(
 			Type:    schemas.Ptr("server_error"),
 		},
 	}
-	attachBilledUsageFromContext(ctx, panicErr)
+	AttachBilledUsageFromContext(ctx, panicErr)
 	ProcessAndSendBifrostError(ctx, postHookRunner, panicErr, responseChan, logger, postHookSpanFinalizer)
 }
 
@@ -4634,23 +4666,21 @@ func HandleStreamCancellation(
 
 	// Bill for tokens the provider already processed before the client
 	// disconnected.
-	attachBilledUsageFromContext(ctx, cancelErr)
+	AttachBilledUsageFromContext(ctx, cancelErr)
 
 	// Send through PostHook chain - this updates the log to "error" status
 	ProcessAndSendBifrostError(ctx, postHookRunner, cancelErr, responseChan, logger, postHookSpanFinalizer)
 }
 
-// attachBilledUsageFromContext copies a streaming provider's in-place
+// AttachBilledUsageFromContext copies a streaming provider's in-place
 // accumulated usage handle (BifrostContextKeyStreamAccumulatedUsage), if any,
 // onto the error's BilledUsage so downstream post-hooks (governance billing,
-// logging cost) can charge for tokens the provider already processed. It is
-// called only where Bifrost ended the stream (a client cancellation, the request
-// deadline, an idle timeout, a panic in the stream goroutine): the provider bills
-// a turn its caller walked away from. A turn the provider failed itself (a 5xx,
-// an exception frame, a truncated or dropped stream) is not billed by it, so
-// those paths call attachStoredRunFromContext instead. No-op when nothing
-// measurable was accumulated, so failures that consumed no tokens bill nothing.
-func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
+// logging cost) can charge for tokens the provider already processed before the
+// stream failed (cancel, timeout, truncation, or a provider stream loop's own
+// error exits). No-op when nothing measurable was accumulated, so failures that
+// consumed no tokens bill nothing. An exit that hands over a stored run
+// (attachStoredRunFromContext) does not call it: the run is billed at settlement.
+func AttachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	if ctx == nil || bifrostErr == nil {
 		return
 	}
@@ -4755,7 +4785,7 @@ func HandleStreamTimeout(
 	}
 
 	// Bill for tokens the provider already processed before the deadline.
-	attachBilledUsageFromContext(ctx, timeoutErr)
+	AttachBilledUsageFromContext(ctx, timeoutErr)
 
 	// Send through PostHook chain - this updates the log to "error" status
 	ProcessAndSendBifrostError(ctx, postHookRunner, timeoutErr, responseChan, logger, postHookSpanFinalizer)
@@ -4790,12 +4820,10 @@ func ProcessAndSendNonSSEStreamError(
 	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
-	// A body that never became SSE is the provider failing the turn and bills
-	// nothing; a stream that stayed silent was ended by Bifrost and bills what was reported.
-	if bifrostStoppedReading(err) {
-		attachBilledUsageFromContext(ctx, bifrostError)
-	} else {
-		attachStoredRunFromContext(ctx, bifrostError)
+	// A stream Bifrost stopped reading bills what was reported; any other failure
+	// hands over a stored run if there is one, and otherwise bills what was reported.
+	if bifrostStoppedReading(err) || !attachStoredRunFromContext(ctx, bifrostError) {
+		AttachBilledUsageFromContext(ctx, bifrostError)
 	}
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
@@ -4827,15 +4855,22 @@ func ProcessAndSendError(
 	var carrier BifrostErrorCarrier
 	if errors.As(err, &carrier) {
 		if typed := carrier.BifrostError(); typed != nil {
-			// A classified reader error (a Bedrock InvokeModel exception frame) is the
-			// provider failing the turn, so the reported usage is not billed; usage
-			// the error already carries is kept, and a stored run is handed over.
-			if typed.ExtraFields.ProviderJob == nil {
-				attachStoredRunFromContext(ctx, typed)
+			// A classified reader error (a Bedrock InvokeModel exception frame) bills
+			// the reported usage too, unless it carries or is handed a stored run;
+			// usage it already carries is kept.
+			if typed.ExtraFields.ProviderJob == nil && !attachStoredRunFromContext(ctx, typed) && typed.ExtraFields.BilledUsage == nil {
+				AttachBilledUsageFromContext(ctx, typed)
 			}
 			ProcessAndSendBifrostError(ctx, postHookRunner, typed, responseChan, logger, postHookSpanFinalizer)
 			return
 		}
+	}
+	// A chunked body cut before its terminating chunk (BIT-2784) is the same
+	// upstream failure as a stream without its terminal marker: report it as
+	// the retryable truncation error, billed, whichever loop read it.
+	if errors.Is(err, ErrStreamBodyCut) {
+		SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, nil)
+		return
 	}
 	// Send scanner error through channel
 	bifrostError := &schemas.BifrostError{
@@ -4845,16 +4880,33 @@ func ProcessAndSendError(
 			Error:   err,
 		},
 	}
-	// An idle timeout or a line over the reader's limit ends the stream like a cancel
-	// does, so it bills the usage the provider already reported. Any other read error
-	// (a dropped connection) is the provider failing the turn and bills nothing.
-	if bifrostStoppedReading(err) {
-		attachBilledUsageFromContext(ctx, bifrostError)
-	} else {
-		attachStoredRunFromContext(ctx, bifrostError)
+	// A read error (an idle timeout, a dropped connection) ends the stream like a
+	// cancel does, so it bills the usage the provider already reported, unless a
+	// stored run is handed over instead.
+	if bifrostStoppedReading(err) || !attachStoredRunFromContext(ctx, bifrostError) {
+		AttachBilledUsageFromContext(ctx, bifrostError)
 	}
 	// Completes the span as failed before CloseStream, whose safety net would end it OK.
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
+}
+
+// ProcessAndSendErrorWithBilledUsage is ProcessAndSendError for a stream loop
+// that registered an accumulated usage handle
+// (BifrostContextKeyStreamAccumulatedUsage): the reported error also carries,
+// as BilledUsage, the usage the provider consumed before the read failed, as
+// the cancel, timeout and truncation exits do. The caller finalizes the handle
+// (e.g. folds cached tokens) first: the error carries a snapshot of it.
+// ProcessAndSendError attaches the usage too; this name keeps the billing
+// intent explicit at the fork's call sites.
+func ProcessAndSendErrorWithBilledUsage(
+	ctx *schemas.BifrostContext,
+	postHookRunner schemas.PostHookRunner,
+	err error,
+	responseChan chan *schemas.BifrostStreamChunk,
+	logger schemas.Logger,
+	postHookSpanFinalizer func(context.Context),
+) {
+	ProcessAndSendError(ctx, postHookRunner, err, responseChan, logger, postHookSpanFinalizer)
 }
 
 // SendStreamTruncatedError surfaces an upstream stream that ended without a
@@ -4888,8 +4940,12 @@ func SendStreamTruncatedError(
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
-	// The provider ended the turn early, so the usage it reported is not billed.
-	attachStoredRunFromContext(ctx, truncatedErr)
+	// Bill for tokens the provider already produced before the stream died, unless
+	// a stored run is handed over instead.
+	if !attachStoredRunFromContext(ctx, truncatedErr) {
+		AttachBilledUsageFromContext(ctx, truncatedErr)
+	}
+
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	ProcessAndSendBifrostError(ctx, postHookRunner, truncatedErr, responseChan, logger, postHookSpanFinalizer)
 }
@@ -5612,18 +5668,45 @@ func NormalizeRegexNULEscape(pattern string) string {
 // jsonSchemaFormatKey is the JSON Schema keyword naming a value's format.
 const jsonSchemaFormatKey = "format"
 
-// ToolSchemaPolicy is the tool-schema subset a model's validator accepts. The zero
-// value accepts everything, and callers skip the walk for it.
+// ToolSchemaPolicy is the tool-schema subset a model's validator accepts, plus one
+// request-shape rule: DropEmptyRootCombinators is set by the dispatcher when the
+// request carries an empty root combinator, never by a model's caps. The zero value
+// accepts everything, and callers skip the walk for it.
 type ToolSchemaPolicy struct {
-	NormalizeNULEscape bool     // rewrite `\0` to `\x00` in patterns
-	StripLookaround    bool     // remove lookaround assertions from patterns
-	DropPattern        bool     // remove the pattern keyword outright
-	StringFormats      []string // formats a non-numeric schema may keep; nil keeps every format
+	NormalizeNULEscape       bool     // rewrite `\0` to `\x00` in patterns
+	StripLookaround          bool     // remove lookaround assertions from patterns
+	DropPattern              bool     // remove the pattern keyword outright
+	StringFormats            []string // formats a non-numeric schema may keep; nil keeps every format
+	DropEmptyRootCombinators bool     // remove a root anyOf/oneOf/allOf sent as []; a root left empty becomes the no-parameters object schema
 }
 
 // IsZero reports whether the policy leaves every schema untouched.
 func (p ToolSchemaPolicy) IsZero() bool {
-	return !p.NormalizeNULEscape && !p.StripLookaround && !p.DropPattern && p.StringFormats == nil
+	return !p.NormalizeNULEscape && !p.StripLookaround && !p.DropPattern && p.StringFormats == nil && !p.DropEmptyRootCombinators
+}
+
+// HasEmptyRootCombinator reports whether params' root holds an anyOf, oneOf
+// or allOf sent as [].
+func HasEmptyRootCombinator(params *schemas.ToolFunctionParameters) bool {
+	return params != nil && (params.AnyOf != nil && len(params.AnyOf) == 0 ||
+		params.OneOf != nil && len(params.OneOf) == 0 || params.AllOf != nil && len(params.AllOf) == 0)
+}
+
+// ChatToolsHaveEmptyRootCombinator reports whether a function tool's schema
+// root holds an empty combinator (HasEmptyRootCombinator).
+func ChatToolsHaveEmptyRootCombinator(tools []schemas.ChatTool) bool {
+	return slices.ContainsFunc(tools, func(t schemas.ChatTool) bool {
+		return t.Function != nil && HasEmptyRootCombinator(t.Function.Parameters)
+	})
+}
+
+// ResponsesToolsHaveEmptyRootCombinator is ChatToolsHaveEmptyRootCombinator
+// for Responses tools, namespace members included.
+func ResponsesToolsHaveEmptyRootCombinator(tools []schemas.ResponsesTool) bool {
+	return slices.ContainsFunc(tools, func(t schemas.ResponsesTool) bool {
+		return t.ResponsesToolFunction != nil && HasEmptyRootCombinator(t.ResponsesToolFunction.Parameters) ||
+			t.ResponsesToolNamespace != nil && ResponsesToolsHaveEmptyRootCombinator(t.ResponsesToolNamespace.Tools)
+	})
 }
 
 // rewritePattern applies the policy's regex rewrites, returning pattern unchanged
@@ -5824,6 +5907,19 @@ func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaP
 	}
 	if params.Format != nil && p.dropsFormat(*params.Format, params.Type) {
 		edit().Format = nil
+	}
+	if p.DropEmptyRootCombinators && HasEmptyRootCombinator(params) {
+		d := edit()
+		for _, c := range []*[]schemas.OrderedMap{&d.AnyOf, &d.OneOf, &d.AllOf} {
+			if len(*c) == 0 {
+				*c = nil
+			}
+		}
+		// The client sent only empty combinators: the no-parameters tool schema
+		// every wire accepts. Any other typeless root stays typeless (BIT-2384).
+		if !d.HasSchemaFields() {
+			d.Type, d.Properties = "object", schemas.NewOrderedMap()
+		}
 	}
 
 	for _, field := range []struct {

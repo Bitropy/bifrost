@@ -2474,7 +2474,7 @@ func convertToolMessages(ctx context.Context, model string, msgs []schemas.ChatM
 		var toolResultContent []BedrockContentBlock
 		// Converse ignores a cachePoint inside toolResult content, so the last marker trails the block.
 		var cacheControl *schemas.CacheControl
-		if content := schemas.FlattenToolResultMedia(msg.Content, schemas.IsImageBlock); content != msg.Content {
+		if content := schemas.FlattenToolResultMedia(ctx, msg.Content, schemas.IsImageBlock); content != msg.Content {
 			flattened := msg
 			flattened.Content = content
 			msg = flattened
@@ -4097,7 +4097,7 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 			if parameters := tool.Function.Parameters; parameters != nil {
 				var err error
 				// Claude rejects oneOf/anyOf/allOf at the input_schema root.
-				if (len(parameters.OneOf) > 0 || len(parameters.AnyOf) > 0 || len(parameters.AllOf) > 0) && schemas.IsAnthropicModelFamily(ctx, model) {
+				if (parameters.OneOf != nil || parameters.AnyOf != nil || parameters.AllOf != nil) && schemas.IsAnthropicModelFamily(ctx, model) {
 					if parameters, err = anthropic.NormalizeAnthropicToolInputSchema(parameters); err != nil {
 						return nil, nil, err
 					}
@@ -4215,8 +4215,7 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 			}
 			// Fable 5.1+ rejects forced tool use outright; drop both spellings so
 			// the model answers under Converse's default "auto".
-			if toolChoice != nil && (toolChoice.Any != nil || toolChoice.Tool != nil) &&
-				!caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+			if toolChoice != nil && caps.DropForcedToolChoice(ctx, toolChoice.Any != nil || toolChoice.Tool != nil) {
 				toolChoice = nil
 			}
 			if toolChoice != nil {
@@ -4720,7 +4719,8 @@ func jsonHasEmptyObjectKey(data []byte) bool {
 const BedrockMaxCachePoints = 4
 
 // clampBedrockCachePoints drops the EARLIEST cachePoint elements when a request carries more than
-// Bedrock accepts, and returns how many it dropped.
+// Bedrock accepts, and returns how many it dropped. A dropped marker is client intent that never
+// reaches the wire, so it is recorded as AdaptationUnmapped (ADR 0087).
 //
 // Which end to drop matters. Converse caches cumulatively up to each cachePoint, so a marker
 // later in render order (toolConfig -> system -> messages) anchors a strictly longer prefix than
@@ -4733,7 +4733,7 @@ const BedrockMaxCachePoints = 4
 // mid-conversation reminder. Two system + one tool result + one reminder is already exactly 4.
 // Without this clamp the next marker turns a request that merely cached poorly into one that
 // fails outright.
-func clampBedrockCachePoints(req *BedrockConverseRequest) int {
+func clampBedrockCachePoints(ctx *schemas.BifrostContext, req *BedrockConverseRequest) int {
 	if req == nil {
 		return 0
 	}
@@ -4844,6 +4844,7 @@ func clampBedrockCachePoints(req *BedrockConverseRequest) int {
 		req.Messages[i].Content = content[:nc]
 	}
 
+	schemas.AddAdaptation(ctx, schemas.AdaptationUnmapped)
 	return dropped
 }
 

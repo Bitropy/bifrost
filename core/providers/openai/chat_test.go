@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/internal/wirecapture"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -4032,4 +4034,262 @@ func TestCustomProviderZeroCostReachesTheClient(t *testing.T) {
 		}
 		assertZeroCostOnWire(t, usage)
 	})
+}
+
+// TestOpenAIChatRequest_TypelessToolSchemaRootRoundTrips pins that a tool schema
+// root without "type" survives the gateway round trip byte for byte: OpenAI wire
+// decode → ToBifrostChatRequest → ToOpenAIChatRequest → marshal. It used to gain
+// "type":"" (which OpenAI may reject) and, for a root composition, an injected
+// "properties":{}. Inputs are in Normalized() key order, the order the converter
+// emits for prompt-cache determinism. The target is a host and model that accept a
+// root union (OpenAI and Azure Chat Completions flatten it on every model).
+func TestOpenAIChatRequest_TypelessToolSchemaRootRoundTrips(t *testing.T) {
+	tests := []struct {
+		name       string
+		parameters string
+	}{
+		{
+			name:       "root anyOf",
+			parameters: `{"description":"Where to look","anyOf":[{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},{"type":"object","properties":{"lat":{"type":"number"},"lon":{"type":"number"}},"required":["lat","lon"]}]}`,
+		},
+		{
+			name:       "root oneOf",
+			parameters: `{"oneOf":[{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}]}`,
+		},
+		{
+			name:       "bare properties",
+			parameters: `{"properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}`,
+		},
+		{
+			name:       "typed object (control)",
+			parameters: `{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"model":"openai/gpt-5.6","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":` + tt.parameters + `}}]}`
+
+			var in OpenAIChatRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &in))
+
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			bifrostReq := in.ToBifrostChatRequest(ctx)
+			bifrostReq.Provider = schemas.OpenRouter
+			out := ToOpenAIChatRequest(ctx, bifrostReq)
+			require.NotNil(t, out)
+
+			// MarshalProviderRequest is what CheckContextAndGetRequestBody puts on the wire.
+			wire, err := providerUtils.MarshalProviderRequest(out)
+			require.NoError(t, err)
+
+			var decoded struct {
+				Tools []struct {
+					Function struct {
+						Parameters json.RawMessage `json:"parameters"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			require.NoError(t, json.Unmarshal(wire, &decoded))
+			require.Len(t, decoded.Tools, 1)
+			require.Equal(t, tt.parameters, string(decoded.Tools[0].Function.Parameters))
+		})
+	}
+}
+
+// BIT-2906: a tool-result image reaches the OpenAI wire (every OpenAI-compatible provider converts
+// through ToOpenAIChatRequest) as a placeholder: without a size under a request-body rewriter,
+// upstream's sized text without one.
+func TestToOpenAIChatRequest_ToolResultMediaPlaceholderOmitsSizeUnderRewriter(t *testing.T) {
+	wirecapture.AssertPlaceholderSizeFreeUnderRewriter(t, wirecapture.SizedPNG, wirecapture.SizeFreePNG, func(ctx *schemas.BifrostContext) []byte {
+		return wirecapture.JSON(t, ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Input: wirecapture.ChatToolResultImage(wirecapture.PNGDataURL)}))
+	})
+}
+
+// decodeChatMessages decodes OpenAI-shaped messages the way the chat ingress
+// does, so a message-level cache_control is attached by AttachMessageCacheControl.
+func decodeChatMessages(t *testing.T, js string) []schemas.ChatMessage {
+	t.Helper()
+	var msgs []schemas.ChatMessage
+	require.NoError(t, sonic.Unmarshal([]byte(js), &msgs))
+	return msgs
+}
+
+const ccEph = `"cache_control":{"type":"ephemeral"}`
+
+func ccMarked(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = `{"role":"user","content":"m` + string(rune('a'+i)) + `",` + ccEph + `}`
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// TestCacheControlAdaptation_Chat: the chat wire reports AdaptationUnmapped exactly
+// when a client cache_control does not reach the wire as sent or as a breakpoint.
+func TestCacheControlAdaptation_Chat(t *testing.T) {
+	marked := `[{"role":"system","content":"x",` + ccEph + `},{"role":"user","content":"hi"}]`
+	rows := []struct {
+		name, msgs         string
+		provider           schemas.ModelProvider
+		base               schemas.ModelProvider // custom key's base; "" for a native key
+		model              string
+		params             *schemas.ChatParameters
+		wantHas, wantLacks []string
+		wantCounts         map[string]int
+		wantUnmapped       bool
+	}{
+		{name: "gpt-4o strips", msgs: marked, provider: schemas.OpenAI, model: "gpt-4o", wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "azure gpt-4o strips", msgs: marked, provider: schemas.Azure, model: "gpt-4o", wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "mistral key strips", msgs: marked, provider: schemas.Mistral, model: "mistral-large", wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "breakpoint model converts", msgs: marked, provider: schemas.OpenAI, model: "gpt-6.2-sol", wantHas: []string{"prompt_cache_breakpoint"}, wantLacks: []string{"cache_control"}},
+		{name: "breakpoint typeless marker strips", msgs: `[{"role":"user","content":"x","cache_control":{}}]`, provider: schemas.OpenAI, model: "gpt-6.2-sol", wantLacks: []string{"cache_control", "prompt_cache_breakpoint"}, wantUnmapped: true},
+		{name: "breakpoint last part image strips", msgs: `[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}],` + ccEph + `}]`, provider: schemas.OpenAI, model: "gpt-6.2-sol", wantLacks: []string{"cache_control", "prompt_cache_breakpoint"}, wantUnmapped: true},
+		{name: "breakpoint tool_calls-only strips", msgs: `[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}],` + ccEph + `}]`, provider: schemas.OpenAI, model: "gpt-6.2-sol", wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "breakpoint over implicit ceiling", msgs: ccMarked(4), provider: schemas.OpenAI, model: "gpt-6.2-sol", wantCounts: map[string]int{"prompt_cache_breakpoint": 3}, wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "breakpoint explicit ceiling", msgs: ccMarked(4), provider: schemas.OpenAI, model: "gpt-6.2-sol", params: &schemas.ChatParameters{PromptCacheOptions: &schemas.PromptCacheOptions{Mode: schemas.Ptr(PromptCacheBreakpointModeExplicit)}}, wantCounts: map[string]int{"prompt_cache_breakpoint": 4}},
+		{name: "openrouter claude carries", msgs: marked, provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", wantHas: []string{`"text":"x"`, ccEph}},
+		{name: "openrouter claude clamps a fifth", msgs: ccMarked(5), provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", wantCounts: map[string]int{"cache_control": 4}, wantUnmapped: true},
+		{name: "openrouter key on an OpenAI base clamps a fifth", msgs: ccMarked(5), provider: schemas.OpenRouter, base: schemas.OpenAI, model: "anthropic/claude-haiku-4.5", wantCounts: map[string]int{"cache_control": 4}, wantUnmapped: true},
+		{name: "openrouter base under another key strips", msgs: marked, provider: "my-router", base: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", wantLacks: []string{"cache_control"}, wantUnmapped: true},
+		{name: "null message marker", msgs: `[{"role":"user","content":"x","cache_control":null}]`, provider: schemas.OpenAI, model: "gpt-4o"},
+		{name: "null part marker leaves the message marker", msgs: `[{"role":"user","content":[{"type":"text","text":"x","cache_control":null}],` + ccEph + `}]`, provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", wantHas: []string{`"text":"x",` + ccEph}},
+		{name: "no marker", msgs: `[{"role":"user","content":"x"}]`, provider: schemas.OpenAI, model: "gpt-4o"},
+		{name: "tool marker strips", msgs: `[{"role":"user","content":"x"}]`, provider: schemas.OpenAI, model: "gpt-4o",
+			params:    &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "f"}, CacheControl: &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}}}},
+			wantLacks: []string{"cache_control"}, wantUnmapped: true},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := samplingCtx(t)
+			if row.base != "" {
+				ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, row.base)
+			}
+			req := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{Provider: row.provider, Model: row.model, Input: decodeChatMessages(t, row.msgs), Params: row.params})
+			require.NotNil(t, req)
+			out, err := providerUtils.MarshalSorted(req)
+			require.NoError(t, err)
+			wire := string(out)
+			for _, s := range row.wantHas {
+				assert.Contains(t, wire, s)
+			}
+			for _, s := range row.wantLacks {
+				assert.NotContains(t, wire, s)
+			}
+			for s, n := range row.wantCounts {
+				assert.Equal(t, n, strings.Count(wire, s), s)
+			}
+			assert.Equal(t, row.wantUnmapped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationUnmapped), wire)
+		})
+	}
+}
+
+// TestReasoningDetailsReplay_Chat: OpenRouter is sent the client's replayed
+// reasoning_details; every other chat wire carries one text as reasoning_content
+// and reports AdaptationUnmapped when a detail it cannot carry is dropped.
+func TestReasoningDetailsReplay_Chat(t *testing.T) {
+	assistant := func(members string) string {
+		return `[{"role":"user","content":"hi"},{"role":"assistant","content":"ok",` + members + `},{"role":"user","content":"more"}]`
+	}
+	signed := assistant(`"reasoning_details":[{"type":"reasoning.text","text":"think","signature":"sig1","index":0}]`)
+	bare := assistant(`"reasoning_details":[{"type":"reasoning.text","text":"think","index":0}]`)
+	twoTexts := assistant(`"reasoning_details":[{"type":"reasoning.text","text":"a","index":0},{"type":"reasoning.text","text":"b","index":1}]`)
+	encrypted := assistant(`"reasoning_details":[{"type":"reasoning.encrypted","data":"enc","index":0}]`)
+	alias := assistant(`"reasoning":"think"`)
+	rows := []struct {
+		name, msgs         string
+		provider, base     schemas.ModelProvider
+		wantHas, wantLacks []string
+		wantUnmapped       bool
+	}{
+		{name: "openrouter carries a signed detail", msgs: signed, provider: schemas.OpenRouter, wantHas: []string{`"reasoning_details":[{`, `"signature":"sig1"`, `"reasoning_content":"think"`}},
+		{name: "openrouter key on an OpenAI base carries", msgs: encrypted, provider: schemas.OpenRouter, base: schemas.OpenAI, wantHas: []string{`"data":"enc"`}},
+		{name: "openrouter base under another key drops", msgs: signed, provider: "my-router", base: schemas.OpenRouter, wantLacks: []string{"reasoning_details", "sig1"}, wantUnmapped: true},
+		{name: "openai drops a signature", msgs: signed, provider: schemas.OpenAI, wantHas: []string{`"reasoning_content":"think"`}, wantLacks: []string{"reasoning_details", "sig1"}, wantUnmapped: true},
+		{name: "openai drops an encrypted token", msgs: encrypted, provider: schemas.OpenAI, wantLacks: []string{"reasoning_details", "enc"}, wantUnmapped: true},
+		{name: "openai drops a second text", msgs: twoTexts, provider: schemas.OpenAI, wantHas: []string{`"reasoning_content":"a"`}, wantLacks: []string{`"b"`}, wantUnmapped: true},
+		{name: "openai carries one bare text", msgs: bare, provider: schemas.OpenAI, wantHas: []string{`"reasoning_content":"think"`}, wantLacks: []string{"reasoning_details"}},
+		{name: "openai carries the reasoning alias", msgs: alias, provider: schemas.OpenAI, wantHas: []string{`"reasoning_content":"think"`}},
+		{name: "no reasoning", msgs: assistant(`"refusal":null`), provider: schemas.OpenAI},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := samplingCtx(t)
+			if row.base != "" {
+				ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, row.base)
+			}
+			var in []OpenAIMessage
+			require.NoError(t, sonic.Unmarshal([]byte(row.msgs), &in))
+			req := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{Provider: row.provider, Model: "anthropic/claude-haiku-4.5", Input: ConvertOpenAIMessagesToBifrostMessages(in)})
+			require.NotNil(t, req)
+			out, err := providerUtils.MarshalSorted(req)
+			require.NoError(t, err)
+			wire := string(out)
+			for _, s := range row.wantHas {
+				assert.Contains(t, wire, s)
+			}
+			for _, s := range row.wantLacks {
+				assert.NotContains(t, wire, s)
+			}
+			assert.Equal(t, row.wantUnmapped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationUnmapped), wire)
+		})
+	}
+}
+
+// TestReasoningObject_Chat: OpenRouter is sent the client's reasoning object when
+// it asks for more than an effort; every other chat wire sends reasoning_effort and
+// reports AdaptationUnmapped for a member it cannot carry.
+func TestReasoningObject_Chat(t *testing.T) {
+	r := func(enabled *bool, effort *string, maxTokens *int) *schemas.ChatReasoning {
+		return &schemas.ChatReasoning{Enabled: enabled, Effort: effort, MaxTokens: maxTokens}
+	}
+	high, on := schemas.Ptr("high"), schemas.Ptr(true)
+	rows := []struct {
+		name               string
+		provider, base     schemas.ModelProvider
+		custom             bool
+		model              string
+		reasoning          *schemas.ChatReasoning
+		wantHas, wantLacks []string
+		wantUnmapped       bool
+	}{
+		{name: "openrouter effort stays reasoning_effort", provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", reasoning: r(nil, high, nil), wantHas: []string{`"reasoning_effort":"high"`}, wantLacks: []string{`"reasoning":`}},
+		{name: "openrouter max_tokens carried", provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", reasoning: r(nil, nil, schemas.Ptr(1024)), wantHas: []string{`"reasoning":{"max_tokens":1024}`}, wantLacks: []string{"reasoning_effort"}},
+		{name: "openrouter enabled carried", provider: schemas.OpenRouter, base: schemas.OpenAI, model: "anthropic/claude-haiku-4.5", reasoning: r(on, nil, nil), wantHas: []string{`"reasoning":{"enabled":true}`}},
+		{name: "openrouter enabled and effort carried", provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", reasoning: r(on, high, nil), wantHas: []string{`"enabled":true`, `"effort":"high"`}, wantLacks: []string{"reasoning_effort"}},
+		{name: "openrouter display dropped", provider: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", reasoning: &schemas.ChatReasoning{Effort: high, Display: schemas.Ptr("summarized")}, wantLacks: []string{"summarized"}, wantUnmapped: true},
+		{name: "openai effort", provider: schemas.OpenAI, model: "gpt-5", reasoning: r(nil, high, nil), wantHas: []string{`"reasoning_effort":"high"`}, wantLacks: []string{`"reasoning":`}},
+		{name: "openai max_tokens becomes the effort", provider: schemas.OpenAI, model: "gpt-5", reasoning: r(nil, nil, schemas.Ptr(1024)), wantHas: []string{"reasoning_effort"}, wantLacks: []string{"max_tokens"}},
+		{name: "openai max_tokens beside an effort dropped", provider: schemas.OpenAI, model: "gpt-5", reasoning: r(nil, high, schemas.Ptr(1024)), wantHas: []string{`"reasoning_effort":"high"`}, wantUnmapped: true},
+		{name: "openai enabled alone dropped", provider: schemas.OpenAI, model: "gpt-5", reasoning: r(on, nil, nil), wantLacks: []string{"enabled", "reasoning_effort"}, wantUnmapped: true},
+		{name: "openai enabled with an effort", provider: schemas.OpenAI, model: "gpt-5", reasoning: r(on, high, nil), wantHas: []string{`"reasoning_effort":"high"`}, wantLacks: []string{"enabled"}},
+		{name: "openai type dropped", provider: schemas.OpenAI, model: "gpt-5", reasoning: &schemas.ChatReasoning{Type: schemas.Ptr("between_tools")}, wantLacks: []string{"between_tools"}, wantUnmapped: true},
+		{name: "openrouter base under another key: max_tokens becomes the effort", provider: "my-router", base: schemas.OpenRouter, model: "anthropic/claude-haiku-4.5", reasoning: r(nil, nil, schemas.Ptr(1024)), wantHas: []string{"reasoning_effort"}, wantLacks: []string{`"reasoning":`}},
+		{name: "custom provider max_tokens dropped", provider: "my-vllm", base: schemas.OpenAI, custom: true, model: "qwen3", reasoning: r(nil, nil, schemas.Ptr(1024)), wantLacks: []string{`"reasoning":`, "reasoning_effort"}, wantUnmapped: true},
+		{name: "no reasoning", provider: schemas.OpenAI, model: "gpt-5"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := samplingCtx(t)
+			if row.base != "" {
+				ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, row.base)
+			}
+			if row.custom {
+				ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+			}
+			msgs := decodeChatMessages(t, `[{"role":"user","content":"hi"}]`)
+			req := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{Provider: row.provider, Model: row.model, Input: msgs, Params: &schemas.ChatParameters{Reasoning: row.reasoning}})
+			require.NotNil(t, req)
+			out, err := providerUtils.MarshalSorted(req)
+			require.NoError(t, err)
+			wire := string(out)
+			for _, s := range row.wantHas {
+				assert.Contains(t, wire, s)
+			}
+			for _, s := range row.wantLacks {
+				assert.NotContains(t, wire, s)
+			}
+			assert.Equal(t, row.wantUnmapped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationUnmapped), wire)
+		})
+	}
 }

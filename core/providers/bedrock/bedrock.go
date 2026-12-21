@@ -341,8 +341,7 @@ func (progress *converseStreamProgress) observe(message eventstream.Message, eve
 	}
 }
 
-// incompleteError reports a stream Bedrock ended before messageStop. It is the
-// provider failing the turn, so it carries no billed usage.
+// incompleteError reports a stream Bedrock ended before messageStop.
 func (progress *converseStreamProgress) incompleteError() *schemas.BifrostError {
 	return providerUtils.NewBifrostUpstreamConnectionError(
 		fmt.Sprintf("Bedrock Converse stream ended before messageStop (events: %d, last event: %q)", progress.eventCount, progress.lastEventType),
@@ -701,9 +700,33 @@ func signAWSRequestWithDefaults(
 		}
 	}
 
-	bodyHash, err := awsauth.HashBody(req)
-	if err != nil {
-		return providerUtils.NewBifrostOperationError("error reading request body", err)
+	// Without a providerUtils.RequestBodyRewriter on ctx the body on the wire is req's own, so
+	// awsauth.HashBody hashes it (as a stream, rewinding it). With one, the body is the small
+	// pre-rewrite one and the signature must cover the rewritten bytes and their length (BIT-2286).
+	var bodyHash string
+	if providerUtils.RequestBodyRewriterFromContext(ctx) == nil || req.Body == nil || req.Body == http.NoBody {
+		hash, err := awsauth.HashBody(req)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error reading request body", err)
+		}
+		bodyHash = hash
+	} else {
+		bodyBytes, err := io.ReadAll(req.Body)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error reading request body", err)
+		}
+		// Restore the body for subsequent reads
+		req.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+
+		// Hash and sign the length of what will actually be sent: the rewritten body. The SDK
+		// signs content-length whenever ContentLength > 0, and DoHTTPRequest sends the rewritten
+		// size, so ContentLength is set to it here.
+		hash, size, err := providerUtils.RewrittenBodyDigest(ctx, bodyBytes)
+		if err != nil {
+			return providerUtils.NewBifrostOperationError("error rewriting request body for signing", err)
+		}
+		bodyHash = hash
+		req.ContentLength = size
 	}
 
 	// Set x-amz-content-sha256 header (required for S3, harmless for other AWS services)
@@ -1193,7 +1216,7 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 
 		// Process AWS Event Stream format
 		decoder := eventstream.NewDecoder()
-		payloadBuf := make([]byte, 0, 1024*1024) // 1MB payload buffer
+		payloadBuf := newStreamPayloadBuffer()
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -1201,7 +1224,7 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 				return
 			}
 			// Decode a single EventStream message
-			message, err := decoder.Decode(idleReader, payloadBuf)
+			message, err := payloadBuf.decode(decoder, idleReader)
 			if err != nil {
 				// If context was cancelled/timed out, let defer handle it
 				if ctx.Err() != nil {
@@ -1567,6 +1590,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		}()
 		var finishReason *string
 		var stopSequence *string // matched sequence from messageStop's additionalModelResponseFields
+		var servedTier *schemas.BifrostServiceTier
 		var progress converseStreamProgress
 		dsml := NewDSMLStreamFilter(ctx, request.Model)
 		chunkIndex := 0
@@ -1574,7 +1598,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		// Process AWS Event Stream format using proper decoder
 		lastChunkTime := startTime
 		decoder := eventstream.NewDecoder()
-		payloadBuf := make([]byte, 0, 1024*1024) // 1MB payload buffer
+		payloadBuf := newStreamPayloadBuffer()
 
 		// Bedrock does not provide a unique identifier for the stream, so we generate one ourselves
 		id := uuid.New().String()
@@ -1602,6 +1626,8 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				normalizeUsage()
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
 				return false
 			}
@@ -1636,7 +1662,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				return
 			}
 			// Decode a single EventStream message
-			message, err := decoder.Decode(idleReader, payloadBuf)
+			message, err := payloadBuf.decode(decoder, idleReader)
 			if err != nil {
 				// If context was cancelled/timed out, let defer handle it
 				if ctx.Err() != nil {
@@ -1648,6 +1674,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						providerUtils.AttachBilledUsageFromContext(ctx, streamErr)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}
@@ -1657,10 +1684,15 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				provider.logger.Warn("Error decoding EventStream message: %v", err)
 				// Transport-level errors (stale/closed connection, unexpected EOF) are retryable.
 				// Use IsBifrostError:false so the retry gate in executeRequestWithRetries can retry.
+				// Bill what the stream consumed before the read failed, folded
+				// first: the error carries a snapshot of the handle.
+				normalizeUsage()
 				if isStreamTransportError(err) {
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, newStreamTransportError(err), responseChan, provider.logger, postHookSpanFinalizer)
+					transportErr := newStreamTransportError(err)
+					providerUtils.AttachBilledUsageFromContext(ctx, transportErr)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, transportErr, responseChan, provider.logger, postHookSpanFinalizer)
 				} else {
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, err, responseChan, provider.logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, err, responseChan, provider.logger, postHookSpanFinalizer)
 				}
 				return
 			}
@@ -1676,6 +1708,10 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 							}
 						}
 						streamErr := newBedrockStreamException("", excType, message.Payload)
+						// A Bedrock exception event: bill what the stream consumed
+						// before it, like the cancel/timeout/truncation exits.
+						normalizeUsage()
+						providerUtils.AttachBilledUsageFromContext(ctx, streamErr)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}
@@ -1689,7 +1725,8 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
 					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
+					normalizeUsage()
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
 				}
 
@@ -1699,6 +1736,15 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 					if !sendEvent(release, nil) {
 						return
 					}
+				}
+
+				// The metadata event reports the served tier: keep it for the final
+				// chunk and mirror it onto the usage handle, so a failed stream
+				// (cancel, timeout, error) bills the served tier's rate too.
+				if streamEvent.ServiceTier != nil && streamEvent.ServiceTier.Type != "" {
+					tier := mapBedrockServiceTierToBifrost(streamEvent.ServiceTier.Type)
+					servedTier = &tier
+					usage.ServiceTier = &tier
 				}
 
 				if streamEvent.Usage != nil {
@@ -1863,6 +1909,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		if sendRaw {
 			held.Attach(&response.ExtraFields, true)
 		}
+		response.ServiceTier = servedTier
 		// Set raw request if enabled
 		if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
 			providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonData)
@@ -2087,7 +2134,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 		// Process AWS Event Stream format using proper decoder
 		lastChunkTime := startTime
 		decoder := eventstream.NewDecoder()
-		payloadBuf := make([]byte, 0, 1024*1024) // 1MB payload buffer
+		payloadBuf := newStreamPayloadBuffer()
 		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
 
@@ -2140,7 +2187,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				return
 			}
 			// Decode a single EventStream message
-			message, err := decoder.Decode(idleReader, payloadBuf)
+			message, err := payloadBuf.decode(decoder, idleReader)
 			if err != nil {
 				// If context was cancelled/timed out, let defer handle it
 				if ctx.Err() != nil {
@@ -2151,6 +2198,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						providerUtils.AttachBilledUsageFromContext(ctx, streamErr)
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}

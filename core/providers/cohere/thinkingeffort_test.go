@@ -85,7 +85,7 @@ func TestToBifrostChatRequest_NoThinkingLeavesReasoningUnset(t *testing.T) {
 // effect, and the effort-only system item is not sent as an empty system message.
 func TestToCohereResponsesRequest_PerMessageEffortSetsThinkingBudget(t *testing.T) {
 	const maxTokens = 32000
-	out, err := ToCohereResponsesRequest(&schemas.BifrostResponsesRequest{
+	out, err := ToCohereResponsesRequest(nil, &schemas.BifrostResponsesRequest{
 		Model: "command-a-reasoning",
 		Input: []schemas.ResponsesMessage{
 			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Review this diff.")}},

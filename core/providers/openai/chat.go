@@ -33,40 +33,53 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 	}
 }
 
-// ToOpenAIChatRequest converts a Bifrost chat completion request to OpenAI format
+// ToOpenAIChatRequest converts a Bifrost chat completion request to OpenAI format.
+// OpenRouter is sent the client's reasoning object; on any other provider a
+// member of it the wire cannot carry is recorded as AdaptationUnmapped.
 func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) *OpenAIChatRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
 	}
+	// Snapshot first: a provider arm may edit the reasoning it was handed.
+	var in *schemas.ChatReasoning
+	if bifrostReq.Params != nil && bifrostReq.Params.Reasoning != nil {
+		in = new(*bifrostReq.Params.Reasoning)
+	}
+	req := toOpenAIChatRequest(ctx, bifrostReq)
+	if in != nil {
+		if req.keepsReasoningObject() {
+			req.carryReasoningObject(in)
+		}
+		if chatReasoningLost(in, req) {
+			schemas.AddAdaptation(ctx, schemas.AdaptationUnmapped)
+		}
+	}
+	return req
+}
+
+func toOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) *OpenAIChatRequest {
 
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
-	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
+	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
+	familyProvider := schemas.FamilyProvider(baseProvider, bifrostReq.Provider)
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: ConvertBifrostMessagesToOpenAIMessages(bifrostReq.Input),
-		Provider: bifrostReq.Provider,
+		Messages: ConvertBifrostMessagesToOpenAIMessages(ctx, bifrostReq.Input),
+		Provider: familyProvider,
 	}
-
-	// OpenRouter replays reasoning_details (signed thinking, redacted blocks) to the underlying
-	// model; without it Claude re-reasons every tool-call turn. A message whose details are all
-	// unsigned text adds nothing reasoning_content lacks and can become an unsigned Claude
-	// thinking block, so details are sent only for messages where one carries a signature or
-	// encrypted data, and then whole: OpenRouter needs the model's sequence unmodified.
-	// Messages map 1:1 with Input here.
-	if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.OpenRouter {
-		for i := range openaiReq.Messages {
-			assistantMessage := openaiReq.Messages[i].OpenAIChatAssistantMessage
-			if assistantMessage == nil {
-				continue
-			}
-			details := bifrostReq.Input[i].ChatAssistantMessage.ReasoningDetails
-			if slices.ContainsFunc(details, func(d schemas.ChatReasoningDetails) bool {
-				return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
-			}) {
-				assistantMessage.ReasoningDetails = details
-			}
-		}
+	// Before inlineChatMidConversationSystem below, which can change the message count.
+	// OpenRouter replays reasoning_details (signed thinking, redacted blocks) to the
+	// underlying model; without it Claude re-reasons every tool-call turn.
+	var reasoningLost bool
+	if openaiReq.keepsReasoningDetails() {
+		reasoningLost = carryReasoningDetails(openaiReq.Messages, bifrostReq.Input)
+	} else {
+		reasoningLost = reasoningDetailsLost(bifrostReq.Input)
+	}
+	if reasoningLost {
+		schemas.AddAdaptation(ctx, schemas.AdaptationUnmapped)
 	}
 
 	if !caps.SupportsDeveloperRole(true) {
@@ -89,10 +102,9 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		}
 		// Drop user field if it exceeds OpenAI's 64 character limit
 		openaiReq.ChatParameters.User = SanitizeUserField(openaiReq.ChatParameters.User)
-		// Fable 5.1+ rejects forced tool use outright. Drop the choice so the model
-		// answers under the default "auto" rather than the provider returning a 400.
-		if openaiReq.ChatParameters.ToolChoice.IsForced() &&
-			!caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(capModel)) {
+		// A model that rejects forced tool use answers under the default "auto"
+		// rather than the provider returning a 400.
+		if caps.DropForcedToolChoice(ctx, openaiReq.ChatParameters.ToolChoice.IsForced()) {
 			openaiReq.ChatParameters.ToolChoice = nil
 		}
 		// The Anthropic integration emits the provider-generic forced tool choice "any".
@@ -102,7 +114,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		// natively keep it.
 		if tc := openaiReq.ChatParameters.ToolChoice; tc != nil && tc.ChatToolChoiceStr != nil &&
 			*tc.ChatToolChoiceStr == string(schemas.ChatToolChoiceTypeAny) &&
-			!caps.ToolChoiceAnySupported(toolChoiceAnySupported(bifrostReq.Provider, capModel)) {
+			!caps.ToolChoiceAnySupported(toolChoiceAnySupported(familyProvider, capModel)) {
 			openaiReq.ChatParameters.ToolChoice = &schemas.ChatToolChoice{
 				ChatToolChoiceStr: schemas.Ptr(string(schemas.ChatToolChoiceTypeRequired)),
 			}
@@ -159,10 +171,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		}
 	}
 
-	// OpenRouter forwards cache_control verbatim to Claude, which rejects more than four
-	// markers outright, so clamp the same way the direct Anthropic path does.
-	if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.OpenRouter && schemas.IsAnthropicModel(capModel) {
+	// The markers MarshalJSON keeps for OpenRouter reach Claude verbatim, which rejects more
+	// than four outright, so clamp the same way the direct Anthropic path does. A marker
+	// clamped away or stripped by MarshalJSON is reported (unmapped).
+	clamped := openaiReq.keepsCacheControl() && schemas.IsAnthropicModel(capModel) &&
 		clampOpenRouterCacheControl(openaiReq, maxResponsesCacheBreakpoints)
+	if clamped || chatCacheControlLost(openaiReq) {
+		schemas.AddAdaptation(ctx, schemas.AdaptationUnmapped)
 	}
 
 	// prompt_cache_options is a gpt-5.6+ model field, valid on any host serving one.
@@ -171,10 +186,10 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.ChatParameters.PromptCacheOptions = nil
 	}
 
-	switch bifrostReq.Provider {
+	switch familyProvider {
 	case schemas.OpenAI, schemas.Azure:
 		openaiReq.normalizeReasoningEffort(caps)
-		openaiReq.stripUnsupportedSamplingParams(caps)
+		openaiReq.stripUnsupportedSamplingParams(ctx, caps)
 		// URL-sourced documents are NOT inlined here. Chat Completions rejects file_url, so they
 		// still have to be resolved before the request goes out - but that is a network fetch that
 		// can fail, and this function has no way to report a failure. Callers invoke
@@ -183,7 +198,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	case schemas.BedrockMantle, schemas.Bedrock:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		if !isGPTOSS(capModel) {
-			openaiReq.stripUnsupportedSamplingParams(caps)
+			openaiReq.stripUnsupportedSamplingParams(ctx, caps)
 		}
 		return openaiReq
 	case schemas.DeepSeek:
@@ -388,24 +403,30 @@ func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) {
 	}
 }
 
-// stripUnsupportedSamplingParams drops sampling fields OpenAI rejects at the request's reasoning effort.
-func (req *OpenAIChatRequest) stripUnsupportedSamplingParams(caps schemas.ModelCaps) {
+// stripUnsupportedSamplingParams drops sampling fields OpenAI rejects at the
+// request's reasoning effort, recording AdaptationSampling when the request set one.
+func (req *OpenAIChatRequest) stripUnsupportedSamplingParams(ctx *schemas.BifrostContext, caps schemas.ModelCaps) {
 	effort := ""
 	if req.ChatParameters.Reasoning != nil && req.ChatParameters.Reasoning.Effort != nil {
 		effort = *req.ChatParameters.Reasoning.Effort
 	}
-	model := caps.Model()
-	if samplingParamUnsupported(caps, schemas.FieldTopP, model, effort) {
-		req.ChatParameters.TopP = nil
+	s := samplingStrip(caps, caps.Model(), effort)
+	p := &req.ChatParameters
+	stripped := false
+	if s.TopP && p.TopP != nil {
+		p.TopP, stripped = nil, true
 	}
-	if samplingParamUnsupported(caps, schemas.FieldTemperature, model, effort) {
-		req.ChatParameters.Temperature = nil
+	if s.Temperature && p.Temperature != nil {
+		p.Temperature, stripped = nil, true
 	}
-	if samplingParamUnsupported(caps, schemas.FieldTopLogprobs, model, effort) {
-		req.ChatParameters.TopLogProbs = nil
+	if s.TopLogprobs && p.TopLogProbs != nil {
+		p.TopLogProbs, stripped = nil, true
 	}
-	if samplingParamUnsupported(caps, schemas.FieldLogprobs, model, effort) {
-		req.ChatParameters.LogProbs = nil
+	if s.Logprobs && p.LogProbs != nil {
+		p.LogProbs, stripped = nil, true
+	}
+	if stripped {
+		schemas.AddAdaptation(ctx, schemas.AdaptationSampling)
 	}
 }
 
@@ -423,11 +444,8 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 		req.MaxCompletionTokens = nil
 	}
 
-	// Mistral does not support ToolChoiceStruct, only simple tool choice strings are supported
-	if req.ToolChoice != nil && req.ToolChoice.ChatToolChoiceStruct != nil {
-		req.ToolChoice.ChatToolChoiceStr = schemas.Ptr("any")
-		req.ToolChoice.ChatToolChoiceStruct = nil
-	}
+	req.applyMistralToolChoice()
+	req.rewriteMistralToolCallIDs()
 
 	if req.Reasoning != nil && req.Reasoning.Effort != nil {
 		req.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
@@ -539,6 +557,61 @@ func clampBasetenResponsesEffort(effort *string) *string {
 		return schemas.Ptr(schemas.ReasoningEffortHigh)
 	}
 	return effort
+}
+
+// applyMistralToolChoice maps an object tool_choice onto the forms Mistral
+// accepts: the strings "auto" / "none" / "any" / "required", and a named
+// function in OpenAI's own object form, {"type":"function","function":{"name":…}}.
+//
+//   - A named function is kept, so a forced tool stays forced (rewriting it to
+//     "any" let the model call any tool).
+//   - allowed_tools, which Mistral has no form for, becomes its mode ("any"
+//     for required, "auto" otherwise) over the allowed subset of the tools.
+//   - Any other object (a custom tool, a malformed choice) becomes "any", as
+//     before.
+//
+// The caller's choice and tools are never written: both are replaced, not
+// mutated (ChatParameters is a shallow copy of the caller's).
+func (req *OpenAIChatRequest) applyMistralToolChoice() {
+	if req.ToolChoice == nil || req.ToolChoice.ChatToolChoiceStruct == nil {
+		return
+	}
+	choice := req.ToolChoice.ChatToolChoiceStruct
+	switch {
+	case choice.Type == schemas.ChatToolChoiceTypeFunction && choice.Function != nil && choice.Function.Name != "":
+		return
+	case choice.Type == schemas.ChatToolChoiceTypeAllowedTools && choice.AllowedTools != nil:
+		mode := "auto"
+		if choice.AllowedTools.Mode == "required" {
+			mode = "any"
+		}
+		req.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr(mode)}
+		req.Tools = allowedChatTools(req.Tools, choice.AllowedTools.Tools)
+	default:
+		req.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("any")}
+	}
+}
+
+// allowedChatTools returns, in a new slice, the function tools whose names
+// the allowed list holds. An allowed list naming none of the tools keeps
+// every tool, rather than sending a forced choice with no tool to call.
+func allowedChatTools(tools []schemas.ChatTool, allowed []schemas.ChatToolChoiceAllowedToolsTool) []schemas.ChatTool {
+	kept := make([]schemas.ChatTool, 0, len(allowed))
+	for _, tool := range tools {
+		if tool.Function == nil {
+			continue
+		}
+		for _, a := range allowed {
+			if a.Function.Name == tool.Function.Name {
+				kept = append(kept, tool)
+				break
+			}
+		}
+	}
+	if len(kept) == 0 {
+		return tools
+	}
+	return kept
 }
 
 // stripReasoningDetailsExceptToolCalls strips reasoning_content from assistant messages that
@@ -694,10 +767,10 @@ type openRouterCacheRef struct {
 }
 
 // clampOpenRouterCacheControl drops the earliest surplus markers so at most n remain
-// (same trade-off as clampAnthropicCacheBreakpoints).
-func clampOpenRouterCacheControl(req *OpenAIChatRequest, n int) {
+// (same trade-off as clampAnthropicCacheBreakpoints), and reports whether it dropped any.
+func clampOpenRouterCacheControl(req *OpenAIChatRequest, n int) bool {
 	if req == nil {
-		return
+		return false
 	}
 	var buf [8]openRouterCacheRef // stays on the stack for the usual marker counts
 	refs := buf[:0]
@@ -725,7 +798,7 @@ func clampOpenRouterCacheControl(req *OpenAIChatRequest, n int) {
 	}
 	excess := len(refs) - n
 	if excess <= 0 {
-		return
+		return false
 	}
 
 	toolsCopied := false
@@ -760,6 +833,7 @@ func clampOpenRouterCacheControl(req *OpenAIChatRequest, n int) {
 			msg.OpenAIChatAssistantMessage.ToolCalls[ref.toolCall].CacheControl = nil
 		}
 	}
+	return true
 }
 
 // stripChatCacheBreakpointTTL drops breakpoint ttl, which Chat Completions rejects (Responses-only).

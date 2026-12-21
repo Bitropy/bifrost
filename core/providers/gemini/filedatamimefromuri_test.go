@@ -69,7 +69,7 @@ func TestConvertBifrostMessagesToGemini_DerivesFileMimeFromURL(t *testing.T) {
 		},
 	}}
 
-	contents, _, err := convertBifrostMessagesToGemini(msgs)
+	contents, _, err := convertBifrostMessagesToGemini(nil, msgs)
 	require.NoError(t, err)
 	require.NotEmpty(t, contents)
 	require.NotEmpty(t, contents[0].Parts)
@@ -93,7 +93,7 @@ func TestConvertBifrostMessagesToGemini_CallerFileTypeWins(t *testing.T) {
 		},
 	}}
 
-	contents, _, err := convertBifrostMessagesToGemini(msgs)
+	contents, _, err := convertBifrostMessagesToGemini(nil, msgs)
 	require.NoError(t, err)
 	require.NotEmpty(t, contents)
 	require.NotNil(t, contents[0].Parts[0].FileData)
@@ -176,7 +176,7 @@ func TestYouTubeURLWithoutTypeReachesGeminiAsVideo(t *testing.T) {
 	youtube := "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 	t.Run("chat file block", func(t *testing.T) {
-		contents, _, err := convertBifrostMessagesToGemini([]schemas.ChatMessage{{
+		contents, _, err := convertBifrostMessagesToGemini(nil, []schemas.ChatMessage{{
 			Role: schemas.ChatMessageRoleUser,
 			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
 				Type: schemas.ChatContentBlockTypeFile,

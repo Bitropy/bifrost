@@ -5,13 +5,15 @@ import (
 )
 
 // ToPerplexityChatCompletionRequest converts a Bifrost request to Perplexity chat completion request
-func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *PerplexityChatRequest {
+func ToPerplexityChatCompletionRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) *PerplexityChatRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
 	}
 
-	// Perplexity takes text only in a tool message.
-	messages := schemas.FlattenToolMessagesMedia(bifrostReq.Input)
+	// Perplexity takes text only in a tool message, and its wire has no cache
+	// breakpoint (BIT-2764).
+	messages := schemas.ChatMessagesWithoutCacheControl(schemas.FlattenToolMessagesMedia(ctx, bifrostReq.Input))
+	schemas.ReportChatCacheControlDropped(ctx, bifrostReq)
 	perplexityReq := &PerplexityChatRequest{
 		Model:    bifrostReq.Model,
 		Messages: messages,
@@ -28,7 +30,7 @@ func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *
 		perplexityReq.ResponseFormat = bifrostReq.Params.ResponseFormat
 
 		// Tool calling parameters
-		perplexityReq.Tools = bifrostReq.Params.Tools
+		perplexityReq.Tools = schemas.ChatToolsWithoutCacheControl(bifrostReq.Params.Tools)
 		perplexityReq.ToolChoice = bifrostReq.Params.ToolChoice
 		perplexityReq.ParallelToolCalls = bifrostReq.Params.ParallelToolCalls
 

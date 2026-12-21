@@ -226,6 +226,54 @@ func TestSonic_ToolFunctionParameters_PreservesDefsPosition(t *testing.T) {
 	assert.Equal(t, "$defs", keys[0], "$defs should be first key in output, got keys: %v", keys)
 }
 
+func TestSonic_ToolFunctionParameters_CarriesDialectSchema(t *testing.T) {
+	// $schema (the JSON Schema dialect identifier) at the parameters root:
+	// legal JSON Schema emitted by many generators. It must survive
+	// decode -> marshal unchanged, in the client's key order (BIT-2820).
+	input := `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}`
+
+	var params ToolFunctionParameters
+	err := Unmarshal([]byte(input), &params)
+	require.NoError(t, err)
+
+	require.NotNil(t, params.Schema, "$schema must decode into the typed struct")
+	assert.Equal(t, "https://json-schema.org/draft/2020-12/schema", *params.Schema)
+
+	output, err := Marshal(params)
+	require.NoError(t, err)
+	assert.JSONEq(t, input, string(output), "$schema must round-trip")
+
+	inputKeys := ExtractTopLevelKeyOrder([]byte(input))
+	outputKeys := ExtractTopLevelKeyOrder(output)
+	assert.Equal(t, inputKeys, outputKeys, "top-level key order should be preserved")
+
+	// The Anthropic chat egress converts a deep copy of the parameters
+	// (DeepCopyToolFunctionParameters); the dialect id must survive it.
+	cp := DeepCopyToolFunctionParameters(&params)
+	require.NotNil(t, cp.Schema, "the deep copy keeps $schema")
+	cpOutput, err := Marshal(*cp)
+	require.NoError(t, err)
+	assert.JSONEq(t, input, string(cpOutput), "$schema survives the deep copy")
+}
+
+func TestSonic_ToolFunctionParameters_DialectOnlyTypelessRoot(t *testing.T) {
+	// A root carrying only $schema counts as a populated schema: it stays
+	// typeless and is emitted as sent, without a forced "properties":{}.
+	input := `{"$schema":"https://json-schema.org/draft/2020-12/schema"}`
+
+	var params ToolFunctionParameters
+	err := Unmarshal([]byte(input), &params)
+	require.NoError(t, err)
+	require.NotNil(t, params.Schema)
+
+	output, err := Marshal(params)
+	require.NoError(t, err)
+	assert.JSONEq(t, input, string(output), "a $schema-only root round-trips unchanged")
+
+	norm := params.Normalized()
+	require.NotNil(t, norm.Schema, "Normalized keeps $schema")
+}
+
 func TestSonic_ToolFunctionParameters_FullSchemaRoundTrip(t *testing.T) {
 	// A realistic tool schema with $defs at top, specific property order
 	input := `{"$defs":{"Citation":{"type":"object","properties":{"url":{"type":"string"},"text":{"type":"string"}},"required":["url","text"]}},"properties":{"answer":{"type":"string","description":"The answer"},"chain_of_thought":{"type":"string","description":"Reasoning"},"citations":{"type":"array","items":{"$ref":"#/$defs/Citation"}},"is_unanswered":{"type":"boolean"}},"required":["answer","is_unanswered"],"type":"object"}`
@@ -996,6 +1044,48 @@ func TestToolFunctionParameters_ExplicitEmptyObjectPreserved(t *testing.T) {
 	assert.Equal(t, `{}`, string(normalized))
 }
 
+// TestToolFunctionParameters_CarriesEmptyArrays pins BIT-2466: a root
+// required, enum, anyOf, oneOf or allOf sent as [] is carried (omitzero keeps
+// a decoded empty slice, omits a nil one), so a root holding only such a
+// keyword is not turned into {"properties":{}}; DeepCopy keeps it, and
+// Normalized places it in struct order. A root keyword sent as null is the
+// field's zero value and stays dropped, as before.
+func TestToolFunctionParameters_CarriesEmptyArrays(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"type":"object","properties":{"a":{"type":"string"}},"required":[]}`: ``,
+		`{"oneOf":[]}`:  ``,
+		`{"anyOf":[ ]}`: `{"anyOf":[]}`,
+		`{"allOf":[]}`:  ``,
+		`{"type":"object","enum":[],"properties":{}}`:     ``,
+		`{"type":"object","oneOf":[],"properties":{}}`:    ``,
+		`{"required":[],"title":null,"description":null}`: `{"required":[]}`,
+		`{"type":"object","properties":null,"enum":null}`: `{"type":"object","properties":{}}`,
+	} {
+		if want == "" {
+			want = in
+		}
+		var params ToolFunctionParameters
+		require.NoError(t, Unmarshal([]byte(in), &params), in)
+		got, err := Marshal(params)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, string(got), in)
+		got, err = Marshal(DeepCopyToolFunctionParameters(&params))
+		require.NoError(t, err, in)
+		assert.Equal(t, want, string(got), "deep copy of %s", in)
+	}
+
+	// Normalized output does not depend on the client's key order.
+	var a, b ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"enum":[],"required":[],"type":"object"}`), &a))
+	require.NoError(t, Unmarshal([]byte(`{"required":[],"type":"object","enum":[]}`), &b))
+	gotA, err := Marshal(a.Normalized())
+	require.NoError(t, err)
+	gotB, err := Marshal(b.Normalized())
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"enum":[]}`, string(gotA))
+	assert.Equal(t, string(gotA), string(gotB))
+}
+
 func TestToolFunctionParameters_ExplicitEmptyObjectWhitespacePreserved(t *testing.T) {
 	var params ToolFunctionParameters
 	err := Unmarshal([]byte(` { } `), &params)
@@ -1008,6 +1098,30 @@ func TestToolFunctionParameters_ExplicitEmptyObjectWhitespacePreserved(t *testin
 	normalized, err := Marshal(params.Normalized())
 	require.NoError(t, err)
 	assert.Equal(t, `{}`, string(normalized))
+}
+
+// TestToolFunctionParameters_IsExplicitEmptyObject pins that only a decoded raw
+// `{}` with no schema field set since reports true: the exact shape MarshalJSON
+// emits as `{}`.
+func TestToolFunctionParameters_IsExplicitEmptyObject(t *testing.T) {
+	decode := func(t *testing.T, raw string) *ToolFunctionParameters {
+		t.Helper()
+		var params ToolFunctionParameters
+		require.NoError(t, Unmarshal([]byte(raw), &params))
+		return &params
+	}
+	assert.True(t, decode(t, `{}`).IsExplicitEmptyObject())
+	assert.True(t, decode(t, ` { } `).IsExplicitEmptyObject())
+	assert.True(t, decode(t, `{}`).Normalized().IsExplicitEmptyObject(), "Normalized keeps the flag")
+	assert.True(t, DeepCopyToolFunctionParameters(decode(t, `{}`)).IsExplicitEmptyObject(), "the deep copy keeps the flag")
+	assert.False(t, decode(t, `{"type":"object"}`).IsExplicitEmptyObject())
+	assert.False(t, decode(t, `{"properties":{}}`).IsExplicitEmptyObject())
+	assert.False(t, (&ToolFunctionParameters{}).IsExplicitEmptyObject(), "a programmatic zero value was never `{}` on the wire")
+	assert.False(t, (*ToolFunctionParameters)(nil).IsExplicitEmptyObject())
+
+	edited := decode(t, `{}`)
+	edited.Type = "object"
+	assert.False(t, edited.IsExplicitEmptyObject(), "a field set after decoding ends the raw `{}`")
 }
 
 func TestToolFunctionParameters_ExplicitObjectSchemaPreserved(t *testing.T) {
@@ -1061,6 +1175,87 @@ func TestToolFunctionParameters_RootCompositionOmitsEmptyProperties(t *testing.T
 		out, err := Marshal(params)
 		require.NoError(t, err)
 		assert.JSONEq(t, input, string(out))
+	})
+}
+
+// TestToolFunctionParameters_TypelessRootStaysTypeless pins that a schema root
+// without "type" (a root oneOf/anyOf/allOf, or a bare properties object) is
+// re-emitted without "type":"" and without an injected "properties":{}, both on
+// the order-preserving path and after Normalized(); typed roots and the zero
+// value keep the always-emit-properties behaviour.
+func TestToolFunctionParameters_TypelessRootStaysTypeless(t *testing.T) {
+	tests := []struct {
+		name           string
+		in             string
+		wantMarshal    string
+		wantNormalized string
+	}{
+		{
+			name:           "root anyOf",
+			in:             `{"anyOf":[{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},{"type":"object","properties":{"zip":{"type":"string"}},"required":["zip"]}]}`,
+			wantMarshal:    `{"anyOf":[{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},{"type":"object","properties":{"zip":{"type":"string"}},"required":["zip"]}]}`,
+			wantNormalized: `{"anyOf":[{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},{"type":"object","properties":{"zip":{"type":"string"}},"required":["zip"]}]}`,
+		},
+		{
+			name:           "root oneOf after description",
+			in:             `{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}}],"description":"d"}`,
+			wantMarshal:    `{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}}],"description":"d"}`,
+			wantNormalized: `{"description":"d","oneOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}`,
+		},
+		{
+			name:           "root allOf",
+			in:             `{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}`,
+			wantMarshal:    `{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}`,
+			wantNormalized: `{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}`,
+		},
+		{
+			name:           "bare properties",
+			in:             `{"required":["q"],"properties":{"q":{"type":"string"}}}`,
+			wantMarshal:    `{"required":["q"],"properties":{"q":{"type":"string"}}}`,
+			wantNormalized: `{"properties":{"q":{"type":"string"}},"required":["q"]}`,
+		},
+		{
+			name:           "explicit empty type is dropped",
+			in:             `{"type":"","anyOf":[{"type":"null"}]}`,
+			wantMarshal:    `{"anyOf":[{"type":"null"}]}`,
+			wantNormalized: `{"anyOf":[{"type":"null"}]}`,
+		},
+		{
+			name:           "typed object without properties still emits them",
+			in:             `{"type":"object"}`,
+			wantMarshal:    `{"type":"object","properties":{}}`,
+			wantNormalized: `{"type":"object","properties":{}}`,
+		},
+		{
+			name:           "typed array still emits properties",
+			in:             `{"type":"array","items":{"type":"string"}}`,
+			wantMarshal:    `{"type":"array","items":{"type":"string"},"properties":{}}`,
+			wantNormalized: `{"type":"array","properties":{},"items":{"type":"string"}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var params ToolFunctionParameters
+			require.NoError(t, Unmarshal([]byte(tt.in), &params))
+
+			marshaled, err := Marshal(params)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMarshal, string(marshaled))
+
+			normalized, err := Marshal(params.Normalized())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantNormalized, string(normalized))
+
+			sorted, err := MarshalSorted(params.Normalized())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantNormalized, string(sorted))
+		})
+	}
+
+	t.Run("zero value", func(t *testing.T) {
+		marshaled, err := Marshal(ToolFunctionParameters{})
+		require.NoError(t, err)
+		assert.Equal(t, `{"properties":{}}`, string(marshaled))
 	})
 }
 

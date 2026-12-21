@@ -2981,7 +2981,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				var schemaObject interface{}
 				if parameters := tool.ResponsesToolFunction.Parameters; parameters != nil {
 					// Claude rejects oneOf/anyOf/allOf at the input_schema root.
-					if (len(parameters.OneOf) > 0 || len(parameters.AnyOf) > 0 || len(parameters.AllOf) > 0) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+					if (parameters.OneOf != nil || parameters.AnyOf != nil || parameters.AllOf != nil) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 						var err error
 						if parameters, err = anthropic.NormalizeAnthropicToolInputSchema(parameters); err != nil {
 							return nil, err
@@ -3095,8 +3095,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 		}
 		// Fable 5.1+ rejects forced tool use outright; drop both spellings so
 		// the model answers under Converse's default "auto".
-		if bedrockToolChoice != nil && (bedrockToolChoice.Any != nil || bedrockToolChoice.Tool != nil) &&
-			!caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+		if bedrockToolChoice != nil && caps.DropForcedToolChoice(ctx, bedrockToolChoice.Any != nil || bedrockToolChoice.Tool != nil) {
 			bedrockToolChoice = nil
 		}
 		// Only attach tool_choice when tools are actually present. Bedrock
@@ -3175,7 +3174,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 		// Bedrock rejects a request carrying more than BedrockMaxCachePoints markers outright,
 		// so trim the earliest rather than let the whole call fail. Runs last, after every
 		// converter branch has contributed its markers.
-		clampBedrockCachePoints(bedrockReq)
+		clampBedrockCachePoints(ctx, bedrockReq)
 	}
 	applyBedrockDropBlockRetry(ctx, bedrockReq, bifrostReq.Model)
 

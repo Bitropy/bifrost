@@ -18,13 +18,14 @@ var unsupportedSystemPromptModels = []string{
 	"xai/grok-4",
 }
 
-func ToReplicateChatRequest(bifrostReq *schemas.BifrostChatRequest) (*ReplicatePredictionRequest, error) {
+func ToReplicateChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) (*ReplicatePredictionRequest, error) {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil, fmt.Errorf("bifrost request is nil or input is nil")
 	}
 
 	// Build the input from messages
 	input := &ReplicatePredictionRequestInput{}
+	schemas.ReportChatCacheControlDropped(ctx, bifrostReq) // no cache breakpoint on this wire
 
 	isGPT5Structured := strings.HasPrefix(bifrostReq.Model, string(schemas.OpenAI)) && strings.Contains(bifrostReq.Model, "gpt-5-structured")
 
@@ -32,15 +33,16 @@ func ToReplicateChatRequest(bifrostReq *schemas.BifrostChatRequest) (*ReplicateP
 	if len(bifrostReq.Input) > 0 && strings.HasPrefix(bifrostReq.Model, string(schemas.OpenAI)) {
 		if isGPT5Structured {
 			responsesMessages := []schemas.ResponsesMessage{}
-			for _, msg := range bifrostReq.Input {
+			for _, msg := range schemas.ChatMessagesWithoutCacheControl(bifrostReq.Input) {
 				responsesMessages = append(responsesMessages, msg.ToResponsesMessages()...)
 			}
 			if len(responsesMessages) > 0 {
 				input.InputItemList = responsesMessages
 			}
 		} else {
-			// An OpenAI model on Replicate takes text only in a tool message, as on OpenAI.
-			input.Messages = schemas.FlattenToolMessagesMedia(bifrostReq.Input)
+			// An OpenAI model on Replicate takes text only in a tool message, as on OpenAI,
+			// and this wire has no cache breakpoint (BIT-2764).
+			input.Messages = schemas.ChatMessagesWithoutCacheControl(schemas.FlattenToolMessagesMedia(ctx, bifrostReq.Input))
 		}
 	} else {
 		// Extract system prompt and build conversation prompt
@@ -294,15 +296,13 @@ func (response *ReplicatePredictionResponse) ToBifrostChatResponse() *schemas.Bi
 
 	bifrostResponse.Choices = []schemas.BifrostResponseChoice{choice}
 
-	// Extract usage information from logs
-	if response.Logs != nil {
-		inputTokens, outputTokens, totalTokens, found := parseTokenUsageFromLogs(response.Logs, schemas.ChatCompletionRequest)
-		if found {
-			bifrostResponse.Usage = &schemas.BifrostLLMUsage{
-				PromptTokens:     inputTokens,
-				CompletionTokens: outputTokens,
-				TotalTokens:      totalTokens,
-			}
+	// Usage from the prediction's metrics, else its logs
+	inputTokens, outputTokens, totalTokens, found := predictionTokenUsage(response.Metrics, response.Logs, schemas.ChatCompletionRequest)
+	if found {
+		bifrostResponse.Usage = &schemas.BifrostLLMUsage{
+			PromptTokens:     inputTokens,
+			CompletionTokens: outputTokens,
+			TotalTokens:      totalTokens,
 		}
 	}
 

@@ -63,6 +63,7 @@ func AcquireAnthropicMessageResponse() *AnthropicMessageResponse {
 // ReleaseAnthropicMessageResponse returns an Anthropic chat response to the pool.
 func ReleaseAnthropicMessageResponse(resp *AnthropicMessageResponse) {
 	if resp != nil {
+		resp.rawBody = nil
 		anthropicMessageResponsePool.Put(resp)
 	}
 }
@@ -267,7 +268,7 @@ func completeRequest(
 	// (matches the original per-provider completeRequest ordering).
 	req.Header.SetContentType("application/json")
 
-	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), providerName, betaHeaderOverrides); len(betaHeaders) > 0 {
+	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), schemas.ResolveFamilyProvider(ctx, providerName), betaHeaderOverrides); len(betaHeaders) > 0 {
 		req.Header.Set(AnthropicBetaHeader, strings.Join(betaHeaders, ","))
 	} else {
 		req.Header.Del(AnthropicBetaHeader)
@@ -690,6 +691,7 @@ func HandleAnthropicChatCompletionRequest(
 	}
 	// Create final response
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
+	response.SetRawBody(responseBody)
 	bifrostResponse := response.ToBifrostChatResponse(ctx)
 	if convTracer != nil {
 		convTracer.EndSpan(convHandle, schemas.SpanStatusOk, "")
@@ -951,12 +953,6 @@ func accumulateAnthropicResponsesUsage(usage *schemas.ResponsesResponseUsage, bi
 		if usage.OutputTokensDetails.NumSearchQueries == nil || n > *usage.OutputTokensDetails.NumSearchQueries {
 			usage.OutputTokensDetails.NumSearchQueries = schemas.Ptr(n)
 		}
-		if usage.ToolUsage == nil {
-			usage.ToolUsage = &schemas.ToolUsage{}
-		}
-		if usage.ToolUsage.WebSearch == nil || n > usage.ToolUsage.WebSearch.NumRequests {
-			usage.ToolUsage.WebSearch = &schemas.WebSearchToolUsage{NumRequests: n}
-		}
 		if billedUsage != nil {
 			if billedUsage.CompletionTokensDetails == nil {
 				billedUsage.CompletionTokensDetails = &schemas.ChatCompletionTokensDetails{}
@@ -964,13 +960,11 @@ func accumulateAnthropicResponsesUsage(usage *schemas.ResponsesResponseUsage, bi
 			if billedUsage.CompletionTokensDetails.NumSearchQueries == nil || n > *billedUsage.CompletionTokensDetails.NumSearchQueries {
 				billedUsage.CompletionTokensDetails.NumSearchQueries = schemas.Ptr(n)
 			}
-			if billedUsage.ToolUsage == nil {
-				billedUsage.ToolUsage = &schemas.ToolUsage{}
-			}
-			if billedUsage.ToolUsage.WebSearch == nil || n > billedUsage.ToolUsage.WebSearch.NumRequests {
-				billedUsage.ToolUsage.WebSearch = &schemas.WebSearchToolUsage{NumRequests: n}
-			}
 		}
+	}
+	foldServerToolUsage(&usage.ToolUsage, usageToProcess.ServerToolUse)
+	if billedUsage != nil {
+		foldServerToolUsage(&billedUsage.ToolUsage, usageToProcess.ServerToolUse)
 	}
 	// Extended-thinking tokens. Max-merged (per-request total, not per-event
 	// increment) and mirrored onto the billing handle so a mid-stream cancel or
@@ -1045,7 +1039,7 @@ func HandleAnthropicChatCompletionStreaming(
 	// credential. Skips anthropic-beta — MergeBetaHeaders below owns the final value.
 	providerUtils.SetPassthroughHeadersForStreaming(ctx, req, providerName, []string{AnthropicBetaHeader})
 
-	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), providerName, betaHeaderOverrides); len(betaHeaders) > 0 {
+	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), schemas.ResolveFamilyProvider(ctx, providerName), betaHeaderOverrides); len(betaHeaders) > 0 {
 		req.Header.Set(AnthropicBetaHeader, strings.Join(betaHeaders, ","))
 	} else {
 		req.Header.Del(AnthropicBetaHeader)
@@ -1238,6 +1232,7 @@ func HandleAnthropicChatCompletionStreaming(
 		// True once message_stop arrives — Anthropic's only completion signal.
 		sawTerminalEvent := false
 
+		var event AnthropicStreamEvent
 		for {
 			// If context was cancelled/timed out, let defer handle it
 			if ctx.Err() != nil {
@@ -1255,19 +1250,22 @@ func HandleAnthropicChatCompletionStreaming(
 					normalizeUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading %s stream: %v", providerName, readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					// Bill what the stream consumed before the read failed (folded above):
+					// the error carries a snapshot of the handle.
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					return
 				}
 				break
 			}
-			eventData := string(eventDataBytes)
-			if eventType == "" || eventData == "" {
+			if eventType == "" || len(eventDataBytes) == 0 {
 				continue
 			}
-			var event AnthropicStreamEvent
+			// One event value per stream, reset per event: nothing keeps its
+			// address, only the pointers it holds, which each decode allocates anew.
+			event = AnthropicStreamEvent{}
 			// Per-event decode -> "response-parse" (Serialization) stream phase.
 			parseStart := time.Now()
-			umErr := sonic.Unmarshal([]byte(eventData), &event)
+			umErr := decodeAnthropicStreamEvent(eventDataBytes, &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
 				logger.Warn("Failed to parse message_start event: %v", umErr)
@@ -1306,13 +1304,8 @@ func HandleAnthropicChatCompletionStreaming(
 					if n := usageToProcess.ServerToolUse.WebSearchRequests; usage.CompletionTokensDetails.NumSearchQueries == nil || n > *usage.CompletionTokensDetails.NumSearchQueries {
 						usage.CompletionTokensDetails.NumSearchQueries = &n
 					}
-					if usage.ToolUsage == nil {
-						usage.ToolUsage = &schemas.ToolUsage{}
-					}
-					if n := usageToProcess.ServerToolUse.WebSearchRequests; usage.ToolUsage.WebSearch == nil || n > usage.ToolUsage.WebSearch.NumRequests {
-						usage.ToolUsage.WebSearch = &schemas.WebSearchToolUsage{NumRequests: n}
-					}
 				}
+				foldServerToolUsage(&usage.ToolUsage, usageToProcess.ServerToolUse)
 				// Extended-thinking tokens. Max-merged like the other counters because usage
 				// arrives split across message_start and message_delta; the value is a
 				// per-request total, not a per-event increment, so summing would inflate it.
@@ -1325,13 +1318,13 @@ func HandleAnthropicChatCompletionStreaming(
 					}
 				}
 				// Capture served tier + fast mode + inference geography (top-level response
-				// fields). Speed and InferenceGeo are mirrored onto the billing usage handle
-				// so a mid-stream cancel/timeout can still apply the served-tier multiplier
-				// (billed usage is otherwise bare); BifrostLLMUsage has no service_tier field,
-				// so that one can only ride the final chunk's response envelope.
+				// fields). All three are mirrored onto the billing usage handle so a failed
+				// stream (cancel, timeout, truncation, error event, read error) can still
+				// apply the served-tier multiplier (billed usage is otherwise bare).
 				if usageToProcess.ServiceTier != nil {
 					mapped := MapAnthropicServiceTierToBifrost(*usageToProcess.ServiceTier)
 					servedServiceTier = &mapped
+					usage.ServiceTier = &mapped
 				}
 				if usageToProcess.Speed != nil {
 					servedSpeed = usageToProcess.Speed
@@ -1414,7 +1407,7 @@ func HandleAnthropicChatCompletionStreaming(
 						chunkIndex++
 
 						if sendBackRawResponse {
-							response.ExtraFields.RawResponse = eventData
+							response.ExtraFields.RawResponse = string(eventDataBytes)
 							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
 						}
 
@@ -1433,11 +1426,16 @@ func HandleAnthropicChatCompletionStreaming(
 
 			// Per-event mapping -> "convertor" (Convertor) stream phase.
 			convStart := time.Now()
-			response, bifrostErr, isLastChunk := event.ToBifrostChatCompletionStream(ctx, structuredOutputToolName, streamState)
+			response, bifrostErr, isLastChunk := event.toBifrostChatCompletionStream(ctx, structuredOutputToolName, streamState, eventDataBytes)
 			schemas.AddStreamConvert(ctx, time.Since(convStart))
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
+				// An Anthropic error event: bill what the stream consumed before it,
+				// like the cancel/timeout/truncation exits. Fold first: the attach
+				// snapshots the handle.
+				normalizeUsage()
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -1460,7 +1458,7 @@ func HandleAnthropicChatCompletionStreaming(
 				chunkIndex++
 
 				if sendBackRawResponse {
-					response.ExtraFields.RawResponse = eventData
+					response.ExtraFields.RawResponse = string(eventDataBytes)
 					response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
 				}
 
@@ -1512,6 +1510,7 @@ func HandleAnthropicChatCompletionStreaming(
 		if servedFallbackModel != nil {
 			response.ExtraFields.RoutingInfo.ServerSideFallbackModel = servedFallbackModel
 		}
+		response.ExtraFields.ProviderBlockDrops = streamState.providerBlockDrops
 		// Set raw request if enabled
 		if sendBackRawRequest {
 			providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonBody)
@@ -1609,6 +1608,7 @@ func HandleAnthropicResponsesRequest(
 	}
 
 	// Create final response
+	response.SetRawBody(responseBody)
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
 	bifrostResponse := response.ToBifrostResponsesResponse(ctx)
 	if convTracer != nil {
@@ -1725,7 +1725,7 @@ func HandleAnthropicResponsesStream(
 	// credential. Skips anthropic-beta — MergeBetaHeaders below owns the final value.
 	providerUtils.SetPassthroughHeadersForStreaming(ctx, req, providerName, []string{AnthropicBetaHeader})
 
-	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), providerName, betaHeaderOverrides); len(betaHeaders) > 0 {
+	if betaHeaders := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, extraHeaders), schemas.ResolveFamilyProvider(ctx, providerName), betaHeaderOverrides); len(betaHeaders) > 0 {
 		req.Header.Set(AnthropicBetaHeader, strings.Join(betaHeaders, ","))
 	} else {
 		req.Header.Del(AnthropicBetaHeader)
@@ -1936,15 +1936,16 @@ func HandleAnthropicResponsesStream(
 					normalizeBilledUsage()
 					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 					logger.Warn("Error reading %s stream: %v", providerName, readErr)
-					providerUtils.ProcessAndSendError(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
+					// Bill what the stream consumed before the read failed (folded above):
+					// the error carries a snapshot of the handle.
+					providerUtils.ProcessAndSendErrorWithBilledUsage(ctx, postHookRunner, readErr, responseChan, logger, postHookSpanFinalizer)
 					// Already reported; returning (rather than breaking) keeps the
 					// post-loop truncation check from reporting the same stream twice.
 					return
 				}
 				break
 			}
-			eventData := string(eventDataBytes)
-			if eventType == "" || eventData == "" {
+			if eventType == "" || len(eventDataBytes) == 0 {
 				continue
 			}
 			if bytes.Contains(eventDataBytes, []byte(`"amazon-bedrock-`)) {
@@ -1954,7 +1955,7 @@ func HandleAnthropicResponsesStream(
 			}
 			var event AnthropicStreamEvent
 			parseStart := time.Now()
-			umErr := sonic.Unmarshal([]byte(eventData), &event)
+			umErr := decodeAnthropicStreamEvent(eventDataBytes, &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
 				logger.Warn("Failed to parse message_start event: %v", umErr)
@@ -2000,13 +2001,13 @@ func HandleAnthropicResponsesStream(
 				// charge for provider-reported usage before the final chunk arrives.
 				prompt := promptUsage.observe(event.Usage != nil, usageToProcess, eventDataBytes)
 				accumulateAnthropicResponsesUsage(usage, billedUsage, usageToProcess, prompt)
-				// Mirror served tier onto billedUsage so a mid-stream cancel/timeout can
-				// still apply the served-tier multiplier (billed usage is otherwise bare).
-				// service_tier has no home on BifrostLLMUsage, so it is latched for the
-				// final chunk's response envelope only.
+				// Mirror served tier onto billedUsage so a failed stream (cancel, timeout,
+				// truncation, error event, read error) can still apply the served-tier
+				// multiplier (billed usage is otherwise bare).
 				if usageToProcess.ServiceTier != nil {
 					mapped := MapAnthropicServiceTierToBifrost(*usageToProcess.ServiceTier)
 					servedServiceTier = &mapped
+					billedUsage.ServiceTier = &mapped
 				}
 				if usageToProcess.Speed != nil {
 					servedSpeed = usageToProcess.Speed
@@ -2029,7 +2030,7 @@ func HandleAnthropicResponsesStream(
 			}
 
 			convCallStart := time.Now()
-			responses, bifrostErr, isLastChunk := event.ToBifrostResponsesStream(ctx, chunkIndex, streamState)
+			responses, bifrostErr, isLastChunk := event.toBifrostResponsesStream(ctx, chunkIndex, streamState, eventDataBytes)
 			schemas.AddStreamConvert(ctx, time.Since(convCallStart))
 			// Propagate message_delta emission flag to context so the output converter
 			// (ToAnthropicResponsesStreamResponse) can skip synthesizing a duplicate.
@@ -2043,6 +2044,11 @@ func HandleAnthropicResponsesStream(
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
+				// An Anthropic error event: bill what the stream consumed before it,
+				// like the cancel/timeout/truncation exits. Fold first: the attach
+				// snapshots the handle.
+				normalizeBilledUsage()
+				providerUtils.AttachBilledUsageFromContext(ctx, bifrostErr)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, eventDataBytes, sendBackRawRequest, sendBackRawResponse), responseChan, logger, postHookSpanFinalizer)
 				// Already reported; returning (rather than breaking) keeps the
 				// post-loop truncation check from reporting the same stream twice.
@@ -2080,7 +2086,7 @@ func HandleAnthropicResponsesStream(
 					if captureRaw {
 						switch {
 						case i == rawIdx:
-							response.ExtraFields.RawResponse = eventData
+							response.ExtraFields.RawResponse = string(eventDataBytes)
 							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
 							rawAttached = true
 							// The stream's last event takes the held ones ahead of its own.
@@ -2109,6 +2115,7 @@ func HandleAnthropicResponsesStream(
 						}
 						setBedrockInvokeGuardrailOutcome(response.Response, invokeGuardrailAction, invokeGuardrailTrace)
 						response.Response.Usage = usage
+						response.ExtraFields.ProviderBlockDrops = streamState.providerBlockDrops
 						if servedServiceTier != nil {
 							response.Response.ServiceTier = servedServiceTier
 						}
@@ -2136,7 +2143,7 @@ func HandleAnthropicResponsesStream(
 				}
 			}
 			if holdRaw && !rawAttached {
-				held.Hold(eventData)
+				held.Hold(string(eventDataBytes))
 			}
 
 		}
@@ -3493,6 +3500,38 @@ func (provider *AnthropicProvider) ContainerFileDelete(_ *schemas.BifrostContext
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.ContainerFileDeleteRequest, provider.GetProviderKey())
 }
 
+// StreamedPassthroughSupport declares which streamed passthrough bodies Passthrough honours.
+func (provider *AnthropicProvider) StreamedPassthroughSupport() (requestBody, responseBody bool) {
+	return true, true
+}
+
+// passthroughPath is the upstream path of req: the route's endpoint for a ClaudeRoute request. Usage
+// is parsed by path, so it follows the route: Messages only.
+func passthroughPath(req *schemas.BifrostPassthroughRequest) string {
+	if req.ClaudeRoute != "" {
+		return req.ClaudeRoute.AnthropicPath()
+	}
+	return req.Path
+}
+
+// setPassthroughSafeHeaders copies the client headers onto fasthttpReq and returns the client
+// anthropic-beta values it withheld. A custom provider built on anthropic sends none on a ClaudeRoute
+// request, since its upstream need not accept them; native anthropic, and a native instance split off
+// by endpoint (ClaudeNativeVendor), sends them unfiltered, so the dominant native path does no extra work.
+func (provider *AnthropicProvider) setPassthroughSafeHeaders(fasthttpReq *fasthttp.Request, req *schemas.BifrostPassthroughRequest) []string {
+	withhold := req.ClaudeRoute != "" && provider.customProviderConfig != nil && !req.ClaudeNativeVendor
+	for k, v := range req.SafeHeaders {
+		if withhold && strings.EqualFold(k, AnthropicBetaHeader) {
+			continue
+		}
+		fasthttpReq.Header.Set(k, v)
+	}
+	if !withhold {
+		return nil
+	}
+	return mergeBetaValues(nil, headerBetaValues(req.SafeHeaders))
+}
+
 func (provider *AnthropicProvider) Passthrough(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
@@ -3505,14 +3544,13 @@ func (provider *AnthropicProvider) Passthrough(
 		return nil, keyErr
 	}
 
-	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, req.Path, req.RawQuery)
+	path := passthroughPath(req)
+	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, path, req.RawQuery)
 	if err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 
 	fasthttpReq := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(resp)
 	defer fasthttp.ReleaseRequest(fasthttpReq)
 
 	fasthttpReq.Header.SetMethod(req.Method)
@@ -3521,17 +3559,28 @@ func (provider *AnthropicProvider) Passthrough(
 	providerUtils.SetExtraHeaders(ctx, fasthttpReq, provider.networkConfig.ExtraHeaders, nil)
 
 	providerUtils.StripCallerAuthForInsecureURL(url, req.SafeHeaders)
-	for k, v := range req.SafeHeaders {
-		fasthttpReq.Header.Set(k, v)
-	}
+	droppedBetas := provider.setPassthroughSafeHeaders(fasthttpReq, req)
 
 	if key.Value.GetValue() != "" {
 		setKeyAuth(fasthttpReq, key)
 	}
 	fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
 
-	fasthttpReq.SetBody(req.Body)
+	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
+		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
+	}
 
+	if req.StreamResponseBody {
+		streamed, bifrostErr := providerUtils.DoPassthroughStreamResponse(ctx, provider.streamingClient, fasthttpReq, path, provider.networkConfig.StreamIdleTimeoutInSeconds)
+		if bifrostErr == nil {
+			provider.dropRejectedToken(key, streamed.StatusCode)
+			streamed.DroppedBetas = droppedBetas
+		}
+		return streamed, bifrostErr
+	}
+
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, fasthttpReq, resp)
 	defer wait()
 	if bifrostErr != nil {
@@ -3549,7 +3598,7 @@ func (provider *AnthropicProvider) Passthrough(
 
 	var passthroughUsage *schemas.BifrostPassthroughUsage
 	if resp.StatusCode() >= 200 && resp.StatusCode() < 300 {
-		passthroughUsage = ExtractAnthropicPassthroughUsage(req.Path, req.Body, body)
+		passthroughUsage = ExtractAnthropicPassthroughUsage(path, req.Body, body)
 	}
 
 	bifrostResponse := &schemas.BifrostPassthroughResponse{
@@ -3559,9 +3608,10 @@ func (provider *AnthropicProvider) Passthrough(
 		ExtraFields: schemas.BifrostResponseExtraFields{
 			Latency:                 latency.Milliseconds(),
 			ProviderResponseHeaders: headers,
-			PassthroughPath:         req.Path,
+			PassthroughPath:         path,
 		},
 		PassthroughUsage: passthroughUsage,
+		DroppedBetas:     droppedBetas,
 	}
 
 	return bifrostResponse, nil
@@ -3581,7 +3631,8 @@ func (provider *AnthropicProvider) PassthroughStream(
 		return nil, keyErr
 	}
 
-	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, req.Path, req.RawQuery)
+	path := passthroughPath(req)
+	url, err := providerUtils.BuildPassthroughURL(provider.networkConfig.BaseURL, path, req.RawQuery)
 	if err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
@@ -3599,9 +3650,7 @@ func (provider *AnthropicProvider) PassthroughStream(
 	providerUtils.SetExtraHeaders(ctx, fasthttpReq, provider.networkConfig.ExtraHeaders, nil)
 
 	providerUtils.StripCallerAuthForInsecureURL(url, req.SafeHeaders)
-	for k, v := range req.SafeHeaders {
-		fasthttpReq.Header.Set(k, v)
-	}
+	droppedBetas := provider.setPassthroughSafeHeaders(fasthttpReq, req)
 
 	fasthttpReq.Header.Set("Connection", "close")
 
@@ -3647,7 +3696,7 @@ func (provider *AnthropicProvider) PassthroughStream(
 	}
 
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
-	strippedPath := req.Path
+	strippedPath := path
 	if idx := strings.IndexByte(strippedPath, '?'); idx >= 0 {
 		strippedPath = strippedPath[:idx]
 	}
@@ -3660,17 +3709,18 @@ func (provider *AnthropicProvider) PassthroughStream(
 		providerUtils.PassthroughStreamParams{
 			StatusCode:       resp.StatusCode(),
 			Headers:          headers,
-			Path:             req.Path,
+			Path:             path,
 			RawRequest:       req.Body,
 			CancellationBody: req.Body,
 			StartTime:        startTime,
 			Logger:           provider.logger,
+			DroppedBetas:     droppedBetas,
 			HasUsage:         HasAnthropicPassthroughUsage,
 			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 				if messagesUsage != nil {
 					return messagesUsage.ObserveEvent(event)
 				}
-				return ExtractAnthropicPassthroughUsage(req.Path, req.Body, event)
+				return ExtractAnthropicPassthroughUsage(path, req.Body, event)
 			},
 		},
 	), nil

@@ -14,6 +14,8 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWebSearchStreamQueryVariants(t *testing.T) {
@@ -320,7 +322,7 @@ func TestToAnthropicResponsesRequest_StructuredOutput_ToolConversion(t *testing.
 // The model reaches the tool under the default "auto" — with only the bf_so_*
 // tool bound there is nothing else it can call.
 func TestToAnthropicResponsesRequest_StructuredOutput_Fable51_NoForcedToolChoice(t *testing.T) {
-	for _, provider := range toolConversionProviders {
+	for _, provider := range unforceableStandInProviders {
 		for _, model := range []string{"claude-fable-5-1", "claude-mythos-5-1"} {
 			t.Run(string(provider)+"/"+model, func(t *testing.T) {
 				req := &schemas.BifrostResponsesRequest{
@@ -1939,7 +1941,7 @@ func TestConvertBifrostToolsToAnthropicDropsMCPAllowedCallers(t *testing.T) {
 		{"programmatic", []string{"programmatic"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tools, servers, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{mcpTool(tc.callers)}, schemas.Anthropic)
+			tools, servers, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{mcpTool(tc.callers)}, schemas.Anthropic)
 			if err != nil {
 				t.Fatalf("convert failed: %v", err)
 			}
@@ -1959,7 +1961,7 @@ func TestConvertBifrostToolsToAnthropicDropsMCPAllowedCallers(t *testing.T) {
 	// The callers are dropped, so they must not reach the shared code-execution
 	// resolution either: no version raise, and no failure on a legacy version.
 	t.Run("does not raise the code execution version", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{Type: schemas.ResponsesToolTypeCodeInterpreter, ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{}},
 			mcpTool([]string{"programmatic"}),
 		}, schemas.Anthropic)
@@ -1970,7 +1972,7 @@ func TestConvertBifrostToolsToAnthropicDropsMCPAllowedCallers(t *testing.T) {
 	})
 
 	t.Run("does not trip the legacy version guard", func(t *testing.T) {
-		_, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		_, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{
 				Type:                         schemas.ResponsesToolTypeCodeInterpreter,
 				ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Version: schemas.Ptr("code_execution_20250522")},
@@ -1984,7 +1986,7 @@ func TestConvertBifrostToolsToAnthropicDropsMCPAllowedCallers(t *testing.T) {
 
 	// A real programmatic caller alongside an mcp tool is still translated.
 	t.Run("a function tool beside it still gets its caller", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			mcpTool([]string{"programmatic"}),
 			{
 				Type:                  schemas.ResponsesToolTypeFunction,
@@ -2013,7 +2015,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	}
 
 	t.Run("version-less code_interpreter is raised to 20260120", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{Type: schemas.ResponsesToolTypeCodeInterpreter, ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{}},
 			queryTool,
 		}, schemas.Anthropic)
@@ -2025,7 +2027,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	})
 
 	t.Run("explicit version is matched, not raised", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{
 				Type:                         schemas.ResponsesToolTypeCodeInterpreter,
 				ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Version: schemas.Ptr("code_execution_20250825")},
@@ -2040,7 +2042,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	})
 
 	t.Run("no code execution tool falls back to the auto-injected version", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{queryTool}, schemas.Anthropic)
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{queryTool}, schemas.Anthropic)
 		if err != nil {
 			t.Fatalf("convert failed: %v", err)
 		}
@@ -2050,7 +2052,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	// Legacy 20250522 has no allowed_callers value at all. Dropping the caller would
 	// hand the model a tool the request said was sandbox-only, so this fails instead.
 	t.Run("legacy 20250522 is rejected rather than silently widened", func(t *testing.T) {
-		_, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		_, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{
 				Type:                         schemas.ResponsesToolTypeCodeInterpreter,
 				ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Version: schemas.Ptr("code_execution_20250522")},
@@ -2080,7 +2082,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	}
 
 	t.Run("a dropped legacy interpreter with a programmatic caller does not block the request", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{webSearch, legacyInterpreter("programmatic")}, schemas.Anthropic)
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{webSearch, legacyInterpreter("programmatic")}, schemas.Anthropic)
 		if err != nil {
 			t.Fatalf("convert failed: %v", err)
 		}
@@ -2090,7 +2092,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	})
 
 	t.Run("a dropped legacy interpreter does not decide another tool's caller", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{webSearch, legacyInterpreter(), queryTool}, schemas.Anthropic)
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{webSearch, legacyInterpreter(), queryTool}, schemas.Anthropic)
 		if err != nil {
 			t.Fatalf("convert failed: %v", err)
 		}
@@ -2098,7 +2100,7 @@ func TestConvertBifrostToolsToAnthropicTranslatesProgrammaticCaller(t *testing.T
 	})
 
 	t.Run("a request without programmatic callers is untouched", func(t *testing.T) {
-		tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{
+		tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{
 			{Type: schemas.ResponsesToolTypeCodeInterpreter, ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{}},
 			{
 				Type:                  schemas.ResponsesToolTypeFunction,
@@ -2575,7 +2577,7 @@ func TestAnthropicComputerToolUseReplaysWithComputerCallID(t *testing.T) {
 	for _, grouped := range []bool{true, false} {
 		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 		var call *schemas.ResponsesMessage
-		out := convertAnthropicMessagesToBifrostMessages(ctx, msgs, nil, false, grouped, false)
+		out := convertAnthropicMessagesToBifrostMessages(ctx, msgs, nil, false, grouped, false, nil)
 		cancel()
 		for i := range out {
 			if out[i].Type != nil && *out[i].Type == schemas.ResponsesMessageTypeComputerCall {
@@ -2788,7 +2790,7 @@ func TestConvertBifrostToolsToAnthropic_ServerToolCacheControl(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caps := schemas.ResolveModelCaps(schemas.Anthropic, tc.model)
-			tools, _, err := convertBifrostToolsToAnthropic(caps, []schemas.ResponsesTool{responsesToolFromJSON(t, tc.raw)}, schemas.Anthropic)
+			tools, _, err := convertBifrostToolsToAnthropic(nil, caps, []schemas.ResponsesTool{responsesToolFromJSON(t, tc.raw)}, schemas.Anthropic)
 			if err != nil {
 				t.Fatalf("convert failed: %v", err)
 			}
@@ -2817,7 +2819,7 @@ func TestServerToolCacheControlStripLeavesSourceUnchanged(t *testing.T) {
 	strippedForVertex := func(t *testing.T, tools []AnthropicTool) {
 		t.Helper()
 		req := &AnthropicMessageRequest{Model: model, Tools: tools}
-		stripUnsupportedAnthropicFields(req, schemas.Vertex, model)
+		stripUnsupportedAnthropicFields(nil, req, schemas.Vertex, model)
 		if cc := req.Tools[0].CacheControl; cc != nil && cc.Scope != nil {
 			t.Fatalf("precondition: Vertex strip kept the scope %q", *cc.Scope)
 		}
@@ -2826,7 +2828,7 @@ func TestServerToolCacheControlStripLeavesSourceUnchanged(t *testing.T) {
 	t.Run("responses tool to anthropic", func(t *testing.T) {
 		source := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch,
 			CacheControl: &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral, Scope: schemas.Ptr("global")}}
-		tools, _, err := convertBifrostToolsToAnthropic(schemas.ResolveModelCaps(schemas.Vertex, model), []schemas.ResponsesTool{source}, schemas.Vertex)
+		tools, _, err := convertBifrostToolsToAnthropic(nil, schemas.ResolveModelCaps(schemas.Vertex, model), []schemas.ResponsesTool{source}, schemas.Vertex)
 		if err != nil || len(tools) != 1 {
 			t.Fatalf("convert: %v, %+v", err, tools)
 		}
@@ -2844,7 +2846,7 @@ func TestServerToolCacheControlStripLeavesSourceUnchanged(t *testing.T) {
 			t.Fatalf("unmarshal: %v", err)
 		}
 		bifrostReq := req.ToBifrostResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
-		tools, _, err := convertBifrostToolsToAnthropic(schemas.ResolveModelCaps(schemas.Vertex, model), bifrostReq.Params.Tools, schemas.Vertex)
+		tools, _, err := convertBifrostToolsToAnthropic(nil, schemas.ResolveModelCaps(schemas.Vertex, model), bifrostReq.Params.Tools, schemas.Vertex)
 		if err != nil || len(tools) != 1 {
 			t.Fatalf("convert: %v, %+v", err, tools)
 		}
@@ -4467,7 +4469,7 @@ func BenchmarkSearchToolVersionConversion(b *testing.B) {
 		tool := &schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch}
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = convertBifrostToolToAnthropic(caps, tool, schemas.Anthropic, false)
+			_ = convertBifrostToolToAnthropic(nil, caps, tool, schemas.Anthropic, false)
 		}
 	})
 	b.Run("roundtrip", func(b *testing.B) {
@@ -4475,7 +4477,7 @@ func BenchmarkSearchToolVersionConversion(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			neutral := convertAnthropicToolToBifrost(tool)
-			_ = convertBifrostToolToAnthropic(caps, neutral, schemas.Anthropic, false)
+			_ = convertBifrostToolToAnthropic(nil, caps, neutral, schemas.Anthropic, false)
 		}
 	})
 }
@@ -4488,7 +4490,7 @@ func TestSearchToolVersionDefaultsAndOpenAIWire(t *testing.T) {
 		{Type: schemas.ResponsesToolTypeWebFetch},
 		{Type: schemas.ResponsesToolTypeWebFetch, ResponsesToolWebFetch: &schemas.ResponsesToolWebFetch{Version: schemas.Ptr("")}},
 	} {
-		got := convertBifrostToolToAnthropic(caps, &tool, schemas.Anthropic, false)
+		got := convertBifrostToolToAnthropic(nil, caps, &tool, schemas.Anthropic, false)
 		want := AnthropicToolTypeWebSearch20260209
 		if tool.Type == schemas.ResponsesToolTypeWebFetch {
 			want = AnthropicToolTypeWebFetch20260309
@@ -5083,6 +5085,8 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 		return reflect.ValueOf(new(variant))
 	case reflect.TypeOf((*schemas.ReasoningBlockBinding)(nil)):
 		return reflect.ValueOf(&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(fmt.Sprintf("binding-%d", variant))})
+	case reflect.TypeOf((*schemas.ResponsesReasoningExperimental)(nil)):
+		return reflect.ValueOf(&schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: new(fmt.Sprintf("%dh", variant))}})
 	}
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}
@@ -5127,4 +5131,259 @@ func TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired(t *testing.T
 	if !strings.Contains(string(out), `"required":[]`) {
 		t.Fatalf("input_schema lost required: []: %s", out)
 	}
+}
+
+// A named function tool_choice with parallel_tool_calls:false on /v1/responses
+// reaches Claude as {"type":"tool","name":…,"disable_parallel_tool_use":true}:
+// OpenAI's named choice is exactly one call, Anthropic's {"type":"tool"} alone
+// only forces the first (BIT-2370). The flag is the caller's; without it
+// nothing is added, so an Anthropic-semantics caller keeps parallel use.
+func TestToAnthropicResponsesRequest_NamedChoiceParallelToolCalls(t *testing.T) {
+	named := &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+		Type: schemas.ResponsesToolChoiceTypeFunction, Name: schemas.Ptr("get_time"),
+	}}
+	for _, tc := range []struct {
+		name        string
+		parallel    *bool
+		wantDisable bool
+	}{
+		{"false disables parallel use", schemas.Ptr(false), true},
+		{"unset adds nothing", nil, false},
+		{"true adds nothing", schemas.Ptr(true), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ToAnthropicResponsesRequest(schemas.NewBifrostContext(nil, time.Time{}), parallelToolsResponsesReq(named, tc.parallel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.ToolChoice == nil || out.ToolChoice.Type != "tool" || out.ToolChoice.Name != "get_time" {
+				t.Fatalf("tool_choice = %+v, want {type:tool name:get_time}", out.ToolChoice)
+			}
+			got := out.ToolChoice.DisableParallelToolUse != nil && *out.ToolChoice.DisableParallelToolUse
+			if got != tc.wantDisable {
+				t.Errorf("disable_parallel_tool_use = %s, want %v", boolPtrString(out.ToolChoice.DisableParallelToolUse), tc.wantDisable)
+			}
+		})
+	}
+}
+
+// The Anthropic converters read the assistant-prefill capability as the Bedrock converter does:
+// a datasheet record wins, the context key is the fallback, and with neither the request is kept.
+func TestAnthropicConverters_ReadAssistantPrefillCap(t *testing.T) {
+	const model = "claude-opus-4-6"
+	no, yes := false, true
+	user, assistant := schemas.ResponsesInputMessageRoleUser, schemas.ResponsesInputMessageRoleAssistant
+	rows := []struct {
+		name    string
+		record  *bool
+		key     any
+		trimmed bool
+	}{
+		{"no record, no key", nil, nil, false},
+		{"record false", &no, nil, true},
+		{"record true wins over key false", &yes, false, false},
+		{"key false alone", nil, false, true},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			providerUtils.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+				if row.record != nil && p == schemas.Anthropic && m == model {
+					return &schemas.ModelCapabilities{SupportsAssistantPrefill: row.record}
+				}
+				return nil
+			})
+			t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
+			newCtx := func() *schemas.BifrostContext {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if row.key != nil {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, row.key)
+				}
+				return ctx
+			}
+			want := 2
+			if row.trimmed {
+				want = 1
+			}
+
+			chat, err := ToAnthropicChatRequest(newCtx(), &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: model, Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+				{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("The answer is")}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chat.Messages) != want {
+				t.Fatalf("chat: %d messages, want %d", len(chat.Messages), want)
+			}
+
+			responses, err := ToAnthropicResponsesRequest(newCtx(), &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model, Input: []schemas.ResponsesMessage{
+				{Role: &user, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}},
+				{Role: &assistant, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("The answer is")}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(responses.Messages) != want {
+				t.Fatalf("responses: %d messages, want %d", len(responses.Messages), want)
+			}
+		})
+	}
+}
+
+// BIT-3177 S22: chat to Claude through the Responses API (core's own chat→Responses
+// route, ToResponsesRequestForTarget) keeps the cache_control of the text sent
+// alongside tool calls on the Anthropic Messages body.
+func TestChatToResponses_ClaudeToolTurnTextKeepsCacheControl(t *testing.T) {
+	eph := &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}
+	chat := &schemas.BifrostChatRequest{
+		Provider: schemas.Azure, Model: "claude-sonnet-4-5",
+		Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("q")}},
+			{Role: schemas.ChatMessageRoleAssistant,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("reading"), CacheControl: eph}}},
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{
+					{ID: schemas.Ptr("t1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("read"), Arguments: "{}"}},
+				}}},
+			{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("t1")}, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("x")}},
+		},
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	t.Cleanup(ctx.Cancel)
+	out, err := ToAnthropicResponsesRequest(ctx, chat.ToResponsesRequestForTarget(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := sonic.Marshal(out.Messages[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `{"type":"text","text":"reading","cache_control":{"type":"ephemeral"}}`) {
+		t.Fatalf("assistant text block lost its cache_control: %s", body)
+	}
+}
+
+// AC-3: a Responses web tool whose client-selected version the host remaps is sent downgraded and
+// recorded as tool_version at the tool actually sent, whether declared in tools[] or added by
+// value in a tool_addition block; a host without the remap records nothing.
+// webToolsSupplyCodeExecution resolves the same versions but takes no context, so it cannot record.
+func TestConvertBifrostToolToAnthropic_ReportsToolVersion(t *testing.T) {
+	webSearch := func(version string) schemas.ResponsesTool {
+		return schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch, ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{Version: schemas.Ptr(version)}}
+	}
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		version  string
+		wantType AnthropicToolType
+		want     Feature
+	}{
+		{"vertex remaps 20260209", schemas.Vertex, string(AnthropicToolTypeWebSearch20260209), AnthropicToolTypeWebSearch20250305, FeatureToolVersion},
+		{"vertex keeps 20250305", schemas.Vertex, string(AnthropicToolTypeWebSearch20250305), AnthropicToolTypeWebSearch20250305, 0},
+		{"anthropic keeps 20260209", schemas.Anthropic, string(AnthropicToolTypeWebSearch20260209), AnthropicToolTypeWebSearch20260209, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := schemas.ResolveModelCaps(tc.provider, "claude-sonnet-4-6")
+			tools := []schemas.ResponsesTool{webSearch(tc.version), webSearch(tc.version)}
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			out := convertBifrostToolToAnthropic(ctx, caps, &tools[0], tc.provider, false)
+			require.NotNil(t, out)
+			require.NotNil(t, out.Type)
+			assert.Equal(t, tc.wantType, *out.Type)
+			assert.Equal(t, tc.want, RemovedFeatures(ctx))
+
+			ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			converted, _, err := convertBifrostToolsToAnthropic(ctx, caps, tools, tc.provider)
+			require.NoError(t, err)
+			require.Len(t, converted, 2)
+			assert.Equal(t, tc.want, RemovedFeatures(ctx), "two remapped tools record the one bit")
+
+			inline := webSearch(tc.version)
+			ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    "claude-sonnet-4-6",
+				Input: []schemas.ResponsesMessage{
+					{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}},
+					{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+						Type:       schemas.ResponsesInputMessageContentBlockTypeToolAddition,
+						ToolChange: &schemas.ResponsesToolChangeTarget{Type: schemas.ResponsesToolChangeTargetTypeToolDefinition, Definition: &inline},
+					}}}},
+				},
+				Params: &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(64)},
+			})
+			require.NoError(t, err)
+			var sent *AnthropicToolChangeTarget
+			for _, msg := range req.Messages {
+				for _, block := range msg.Content.ContentBlocks {
+					if block.Type == AnthropicContentBlockTypeToolAddition {
+						sent = block.Tool
+					}
+				}
+			}
+			require.NotNil(t, sent)
+			require.NotNil(t, sent.Definition)
+			require.NotNil(t, sent.Definition.Type)
+			assert.Equal(t, tc.wantType, *sent.Definition.Type)
+			assert.Equal(t, tc.want, RemovedFeatures(ctx), "an inline web tool records its remap")
+		})
+	}
+}
+
+func soResponsesRequest(provider schemas.ModelProvider, model string, blocks []schemas.ResponsesMessageContentBlock) *schemas.BifrostResponsesRequest {
+	content := &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")}
+	if blocks != nil {
+		content = &schemas.ResponsesMessageContent{ContentBlocks: blocks}
+	}
+	return &schemas.BifrostResponsesRequest{
+		Provider: provider,
+		Model:    model,
+		Input:    []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: content}},
+		Params:   &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+	}
+}
+
+// TestToAnthropicResponsesRequest_StructuredOutput_VertexUnforceable mirrors the chat converter's
+// Vertex routing. It installs a capability resolver, so it does not run in parallel.
+func TestToAnthropicResponsesRequest_StructuredOutput_VertexUnforceable(t *testing.T) {
+	t.Run("record without forced tool_choice goes native", func(t *testing.T) {
+		setProviderOverride(t, schemas.Vertex, "claude-sonnet-5-5", noForcedToolChoice())
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		out, err := ToAnthropicResponsesRequest(ctx, soResponsesRequest(schemas.Vertex, "claude-sonnet-5-5", nil))
+		require.NoError(t, err)
+		assertNativeFormat(t, ctx, out)
+	})
+
+	t.Run("verbatim thinking under the passthrough flag goes native", func(t *testing.T) {
+		req := soResponsesRequest(schemas.Vertex, "claude-haiku-5-5", nil)
+		req.Params.ExtraParams = map[string]interface{}{"thinking": map[string]any{"type": "adaptive"}}
+		ctx := passthroughCtx()
+		out, err := ToAnthropicResponsesRequest(ctx, req)
+		require.NoError(t, err)
+		assertNativeFormat(t, ctx, out)
+	})
+
+	t.Run("forceable with thinking off keeps the forced stand-in", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		out, err := ToAnthropicResponsesRequest(ctx, soResponsesRequest(schemas.Vertex, "claude-sonnet-4-5@20250929", nil))
+		require.NoError(t, err)
+		assertForcedStandIn(t, ctx, out)
+	})
+
+	t.Run("citations keep the unforced stand-in", func(t *testing.T) {
+		setProviderOverride(t, schemas.Vertex, "claude-sonnet-5-5", noForcedToolChoice())
+		blocks := []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{
+				FileData: schemas.Ptr("plain text document"),
+				FileType: schemas.Ptr("text/plain"),
+			},
+			Citations: &schemas.Citations{Enabled: schemas.Ptr(true)},
+		}}
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		out, err := ToAnthropicResponsesRequest(ctx, soResponsesRequest(schemas.Vertex, "claude-sonnet-5-5", blocks))
+		require.NoError(t, err)
+		assertUnforcedStandIn(t, ctx, out)
+	})
 }

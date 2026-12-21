@@ -167,6 +167,7 @@ type Bifrost struct {
 	mcpFactoryMu               sync.Mutex                            // Orders factory registration against lazy MCP manager creation
 	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
 	dropExcessRequests         atomic.Bool                           // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
+	skipPromptUsageEstimation  atomic.Bool                           // see BifrostConfig.SkipPromptUsageEstimation
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
 	kvStore                    schemas.KVStore                       // optional KV store for session stickiness (nil = disabled)
@@ -190,8 +191,10 @@ type Bifrost struct {
 // a closed channel it panics immediately via goto sclose, before reaching done.
 //
 // To close pq.queue safely you would need a sender-side WaitGroup so that
-// signalClosing could wait for every in-flight producer to finish. That adds
-// non-trivial overhead on the hot request path.
+// signalClosing could wait for every in-flight producer to finish, holding
+// shutdown on the slowest sender. The one sender-side step that does exist,
+// wakeQueue, is a short section under pq.mu that starts workers and never waits
+// on a worker or the queue; it does not make closing pq.queue safe.
 //
 // Instead, pq.done is the sole shutdown signal. Receiving from a closed channel
 // is always safe (returns the zero value immediately), so:
@@ -210,8 +213,17 @@ type Bifrost struct {
 type ProviderQueue struct {
 	queue      chan *ChannelMessage // the actual request queue channel — never closed, see above
 	done       chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
-	closing    uint32               // atomic: 0 = open, 1 = closing
+	closing    uint32               // 0 = open, 1 = closing; set under mu so no worker starts after it, read lock-free elsewhere
 	signalOnce sync.Once
+
+	// On-demand workers (providerworkers.go). mu orders worker starts and idle
+	// exits against each other and against signalClosing.
+	mu          sync.Mutex
+	maxWorkers  int           // 0: not configured yet, no worker starts
+	workers     int           // live workers
+	idle        int           // of those, workers not holding a request
+	idleTimeout time.Duration // set by configureWorkers
+	startWorker func()        // adds to the queue's wait group and starts one worker
 }
 
 func isLargePayloadPassthrough(ctx *schemas.BifrostContext) bool {
@@ -230,11 +242,90 @@ func isLargePayloadPassthrough(ctx *schemas.BifrostContext) bool {
 	return reader != nil
 }
 
+// hasOneShotRequestBody reports a request whose body is a reader the first attempt drains: a
+// large payload (context keys set by the transport) or a passthrough BodyReader (set by a Go SDK
+// caller). Such a body cannot be sent twice.
+func hasOneShotRequestBody(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	return isLargePayloadPassthrough(ctx) ||
+		(req != nil && req.PassthroughRequest != nil && req.PassthroughRequest.BodyReader != nil)
+}
+
+// checkStreamedPassthrough refuses streamed-body fields the provider does not declare
+// (schemas.StreamedPassthroughProvider), and a request that carries both Body and BodyReader.
+func (bifrost *Bifrost) checkStreamedPassthrough(provider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) *schemas.BifrostError {
+	if req.BodyReader != nil && len(req.Body) > 0 {
+		return providerUtils.NewBifrostBadRequestError("passthrough request sets both Body and BodyReader")
+	}
+	var requestBody, responseBody bool
+	if p, ok := bifrost.getProviderByKey(provider).(schemas.StreamedPassthroughProvider); ok {
+		requestBody, responseBody = p.StreamedPassthroughSupport()
+	}
+	if (req.BodyReader != nil && !requestBody) || (req.StreamResponseBody && !responseBody) {
+		return providerUtils.NewBifrostBadRequestError(fmt.Sprintf("streamed passthrough bodies are not supported by the %s provider", provider))
+	}
+	return nil
+}
+
+// validateClaudeRoute refuses every ClaudeRoute request no provider serves, before any provider code
+// runs, so provider branches assume a valid route. The route needs a Model (key selection, model
+// access and alias resolution key on it), no Path (the provider builds the endpoint), and a provider
+// built on anthropic, vertex or azure; count-tokens is unary only, and azure has no count-tokens
+// endpoint, which it answers as AzureProvider.CountTokens does. A malformed route is the calling
+// code's error, not the client's, so it is a configuration error (no status), not a 400.
+func (bifrost *Bifrost) validateClaudeRoute(provider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest, stream bool) *schemas.BifrostError {
+	switch req.ClaudeRoute {
+	case "":
+		return nil
+	case schemas.ClaudeRouteMessages, schemas.ClaudeRouteCountTokens:
+	default:
+		return providerUtils.NewConfigurationError(fmt.Sprintf("unknown Claude route %q", req.ClaudeRoute))
+	}
+	if req.Path != "" {
+		return providerUtils.NewConfigurationError("a Claude route request takes no Path")
+	}
+	if req.Model == "" {
+		return providerUtils.NewBifrostBadRequestError("a Claude route request requires a model")
+	}
+	base := bifrost.claudeRouteBase(provider)
+	if base != schemas.Anthropic && base != schemas.Vertex && base != schemas.Azure {
+		return providerUtils.NewConfigurationError(fmt.Sprintf("Claude route %s is not served by the %s provider", req.ClaudeRoute, provider))
+	}
+	if req.ClaudeRoute == schemas.ClaudeRouteCountTokens {
+		if stream {
+			return providerUtils.NewConfigurationError("Claude route count_tokens has no stream")
+		}
+		if base == schemas.Azure {
+			return providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider)
+		}
+	}
+	return nil
+}
+
+// claudeRouteBase answers which of the Claude-route bases (anthropic, vertex, azure) provider is
+// built on, or "" for any other. It reads the provider instance createBaseProvider built, the same
+// base the worker dispatches on, because baseProviderType asks the account, whose answer may be a
+// per-request copy. An uninitialized provider falls back to the account.
+func (bifrost *Bifrost) claudeRouteBase(provider schemas.ModelProvider) schemas.ModelProvider {
+	switch bifrost.getProviderByKey(provider).(type) {
+	case *anthropic.AnthropicProvider:
+		return schemas.Anthropic
+	case *vertex.VertexProvider:
+		return schemas.Vertex
+	case *azure.AzureProvider:
+		return schemas.Azure
+	case nil:
+		return bifrost.baseProviderType(provider)
+	}
+	return ""
+}
+
 // signalClosing signals the closing of the provider queue.
-// This is lock-free: uses atomic store and sync.Once to safely signal shutdown.
+// sync.Once makes it idempotent; pq.mu orders it against on-demand worker starts.
 func (pq *ProviderQueue) signalClosing() {
 	pq.signalOnce.Do(func() {
+		pq.mu.Lock()
 		atomic.StoreUint32(&pq.closing, 1)
+		pq.mu.Unlock()
 		close(pq.done)
 	})
 }
@@ -354,6 +445,10 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 	bifrost.providers.Store(&[]schemas.Provider{})
 
 	bifrost.dropExcessRequests.Store(config.DropExcessRequests)
+	bifrost.skipPromptUsageEstimation.Store(config.SkipPromptUsageEstimation)
+	if config.KeepRootSchemaComposition {
+		schemas.SetKeepRootSchemaComposition(true)
+	}
 	bifrost.configureUsageEstimationTokenizers(config.UsageEstimationTokenizers)
 
 	if bifrost.keySelector == nil {
@@ -531,6 +626,10 @@ func (bifrost *Bifrost) setModelCatalogOnContext(ctx *schemas.BifrostContext) {
 // We will keep on adding other aspects as required
 func (bifrost *Bifrost) ReloadConfig(config schemas.BifrostConfig) error {
 	bifrost.dropExcessRequests.Store(config.DropExcessRequests)
+	bifrost.skipPromptUsageEstimation.Store(config.SkipPromptUsageEstimation)
+	if config.KeepRootSchemaComposition {
+		schemas.SetKeepRootSchemaComposition(true)
+	}
 	bifrost.configureUsageEstimationTokenizers(config.UsageEstimationTokenizers)
 	return nil
 }
@@ -591,7 +690,9 @@ func (bifrost *Bifrost) ListModelsRequest(ctx *schemas.BifrostContext, req *sche
 // timeouts. The bound is per page, not per provider: every page re-fetches the
 // upstream catalog, so one deadline across the whole walk cut a large catalog
 // off after its first page. 10s fits a slow healthy page (a HuggingFace page takes
-// 3.5-4.8s alone). A var rather than a const so package tests can shrink it.
+// 3.5-4.8s alone). It applies only when the caller set no deadline; a caller that
+// did gets its own (BIT-2567). A var rather than a const so package tests can
+// shrink it.
 var listAllModelsProviderTimeout = 10 * time.Second
 
 // providerModelLister is the optional model-catalog capability ListAllModels
@@ -676,8 +777,9 @@ func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext,
 
 // ListAllModels lists all models from all configured providers.
 // It accumulates responses from all providers with a limit of 1000 per provider to get all results.
-// Each page of a provider poll is bounded by listAllModelsProviderTimeout so one unreachable
-// provider cannot block the aggregate, while a reachable provider still gets every page.
+// Each page of a provider poll is bounded by listAllModelsProviderTimeout, or by the caller's
+// deadline when ctx carries one, so one unreachable provider cannot block the aggregate, while a
+// reachable provider still gets every page.
 // A provider whose poll fails contributes its last-known models from the model catalog (when one with per-provider listings is configured) instead; that
 // list is substituted in the worker, so the plugin post-hooks filter it like a live listing.
 // A poll still running at the deadline contributes nothing, since no post-hook has seen it.
@@ -787,7 +889,14 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				// aggregate until the shared request timeout: at the deadline
 				// tryRequest stops waiting on the worker (the in-flight HTTP call
 				// is abandoned, not cancelled) and wg.Wait() finishes.
-				pageCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
+				// A caller that set its own deadline gets all of it, as before the
+				// bound existed (BIT-2567): the page runs under the caller's
+				// deadline, inherited from ctx along with its cancellation.
+				pageDeadline := time.Now().Add(listAllModelsProviderTimeout)
+				if _, callerHasDeadline := ctx.Deadline(); callerHasDeadline {
+					pageDeadline = schemas.NoDeadline
+				}
+				pageCtx := schemas.NewBifrostContext(ctx, pageDeadline)
 				pageCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
 				pageCtx.SetValue(listAllModelsFallbackKey, true)
 				response, bifrostErr := bifrost.ListModelsRequest(pageCtx, providerRequest)
@@ -2475,6 +2584,84 @@ func (bifrost *Bifrost) VideoDownloadRequest(ctx *schemas.BifrostContext, req *s
 	return response.VideoDownloadResponse, nil
 }
 
+// VideoDownloadStreamRequest downloads video content from the provider without buffering it:
+// it returns the artifact as a body stream plus its content type, and the caller must Close
+// the reader. It runs the same request pipeline as VideoDownloadRequest (PreRequestHooks, key
+// selection, retries across keys on pre-stream errors, post-LLM hooks over the response's
+// metadata), but the artifact itself is never read by core — a post hook that replaced the
+// response would drop the stream, so plugins must treat a VideoDownloadStreamResponse as
+// pass-through. Errors are only retryable before a reader has been produced.
+func (bifrost *Bifrost) VideoDownloadStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostVideoDownloadStreamRequest) (io.ReadCloser, string, *schemas.BifrostError) {
+	if req == nil {
+		return nil, "", &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "video download request is nil",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.VideoDownloadStreamRequest,
+			},
+		}
+	}
+	if req.Provider == "" {
+		return nil, "", &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "provider is required for video download request",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.VideoDownloadStreamRequest,
+			},
+		}
+	}
+	if req.ID == "" {
+		return nil, "", &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "video_id is required for video download request",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.VideoDownloadStreamRequest,
+				Provider:    req.Provider,
+			},
+		}
+	}
+
+	bifrostReq := bifrost.getBifrostRequest()
+	bifrostReq.RequestType = schemas.VideoDownloadStreamRequest
+	bifrostReq.VideoDownloadStreamRequest = req
+
+	response, err := bifrost.handleRequest(ctx, bifrostReq)
+	if err != nil {
+		return nil, "", err
+	}
+	if response == nil || response.VideoDownloadStreamResponse == nil {
+		return nil, "", &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "received nil response from provider",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.VideoDownloadStreamRequest,
+				Provider:    req.Provider,
+			},
+		}
+	}
+	if response.VideoDownloadStreamResponse.Body == nil {
+		return nil, "", &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "provider returned no download body",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.VideoDownloadStreamRequest,
+				Provider:    req.Provider,
+			},
+		}
+	}
+	return response.VideoDownloadStreamResponse.Body, response.VideoDownloadStreamResponse.ContentType, nil
+}
+
 func (bifrost *Bifrost) VideoRemixRequest(ctx *schemas.BifrostContext, req *schemas.BifrostVideoRemixRequest) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
 	if req == nil {
 		return nil, &schemas.BifrostError{
@@ -2908,7 +3095,7 @@ func (bifrost *Bifrost) FileUploadRequest(ctx *schemas.BifrostContext, req *sche
 		}
 	}
 
-	if len(req.File) == 0 && req.FileSource == nil && req.Provider != schemas.Vertex {
+	if len(req.File) == 0 && req.FileSource == nil && bifrost.baseProviderType(req.Provider) != schemas.Vertex {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
 			Error: &schemas.ErrorField{
@@ -3184,6 +3371,23 @@ func (bifrost *Bifrost) CachedContentDeleteRequest(ctx *schemas.BifrostContext, 
 	return response.CachedContentDeleteResponse, nil
 }
 
+// Passthrough forwards req to provider verbatim and returns the upstream status, headers and body.
+//
+// Streamed bodies, on a provider that declares them (schemas.StreamedPassthroughProvider; any
+// other answers 400 before an upstream call):
+//   - BodyReader is sent instead of Body as it is read, with Content-Length when BodySize is known
+//     and chunked when it is negative. A reader can be read once, so the request gets exactly one
+//     attempt and no fallback. A read error other than io.EOF aborts the upstream request before
+//     its terminating chunk, so the upstream holds an incomplete request and acts on nothing.
+//     Body is empty, so usage comes from the response alone: what only the request carries
+//     (speech characters, requested video seconds or image count, container-session and
+//     image-generation tool settings) is absent or defaulted, and no raw request is captured.
+//     The caller holds the only copy of the bytes it sent and bills from it where that matters.
+//   - StreamResponseBody returns a 2xx body as BodyStream, unread, once the headers arrive. The
+//     caller must Close it: Close frees the upstream connection, and closing before EOF abandons
+//     the connection instead of draining it. Any other status comes back in Body, read up to
+//     providerUtils.PassthroughErrorBodyLimit; a longer error body is abandoned. Usage is not
+//     extracted from a streamed body.
 func (bifrost *Bifrost) Passthrough(
 	ctx *schemas.BifrostContext,
 	provider schemas.ModelProvider,
@@ -3196,6 +3400,14 @@ func (bifrost *Bifrost) Passthrough(
 			StatusCode:     &sc,
 			Error:          &schemas.ErrorField{Message: "passthrough request is nil"},
 		}
+	}
+	if req.BodyReader != nil || req.StreamResponseBody {
+		if err := bifrost.checkStreamedPassthrough(provider, req); err != nil {
+			return nil, err
+		}
+	}
+	if err := bifrost.validateClaudeRoute(provider, req, false); err != nil {
+		return nil, err
 	}
 
 	req.Provider = provider
@@ -3231,6 +3443,13 @@ func (bifrost *Bifrost) PassthroughStream(
 			StatusCode:     &sc,
 			Error:          &schemas.ErrorField{Message: "passthrough request is nil"},
 		}
+	}
+
+	if req.BodyReader != nil || req.StreamResponseBody {
+		return nil, providerUtils.NewBifrostBadRequestError("passthrough streams take a byte body; BodyReader and StreamResponseBody are for Passthrough")
+	}
+	if err := bifrost.validateClaudeRoute(provider, req, true); err != nil {
+		return nil, err
 	}
 
 	req.Provider = provider
@@ -4283,8 +4502,8 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 //
 // Concurrency safety — update handoff:
 // UpdateProvider holds a per-provider write lock only while publishing the new
-// provider instance, queue, and workers. It starts the new workers before the
-// old queue is signalled closed, then releases the lock before old workers are
+// provider instance, queue, and workers. It configures the new queue's workers
+// before the old queue is signalled closed, then releases the lock before old workers are
 // waited on. This avoids high-load updates blocking new requests behind the
 // provider read lock while slow in-flight old-worker requests finish.
 func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error {
@@ -4333,11 +4552,7 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	}
 
 	// Step 2: Create new ProviderQueue and wait group with updated settings.
-	newPq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, providerConfig.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
-	}
+	newPq := newProviderQueue(providerConfig)
 	newWaitGroup := &sync.WaitGroup{}
 
 	// Step 3: Atomically replace the provider in the providers slice before new
@@ -4383,26 +4598,23 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		// Retrying as swapping did not work (likely due to concurrent modification)
 	}
 
-	// Step 4: Publish the new queue/wait group and start new workers before old
-	// workers are stopped. This avoids the update-induced no-worker window while
-	// still preventing new producers from seeing partial state until unlock.
+	// Step 4: Publish the new queue/wait group and configure its workers before old
+	// workers are stopped. Workers start as requests arrive; a request queued
+	// before the configuration gets a worker when it is applied.
 	bifrost.requestQueues.Store(providerKey, newPq)
 	bifrost.waitGroups.Store(providerKey, newWaitGroup)
 	bifrost.logger.Debug("stored new queue for provider %s, new producers will use it", providerKey)
 
-	bifrost.logger.Debug("starting %d new workers for provider %s with buffer size %d",
+	bifrost.logger.Debug("up to %d new workers for provider %s with buffer size %d",
 		providerConfig.ConcurrencyAndBufferSize.Concurrency,
 		providerKey,
 		providerConfig.ConcurrencyAndBufferSize.BufferSize)
-	for range providerConfig.ConcurrencyAndBufferSize.Concurrency {
-		newWaitGroup.Add(1)
-		go bifrost.requestWorker(provider, providerConfig, newPq, newWaitGroup)
-	}
+	bifrost.configureProviderWorkers(provider, providerConfig, newPq, newWaitGroup)
 
 	// Step 5: Transfer buffered requests from the old queue to the new queue BEFORE
 	// signalling workers to stop. Old workers are still running and may consume some
-	// items concurrently — that is fine, they process them normally. Since new
-	// workers are already running, successful transfers can be processed immediately.
+	// items concurrently — that is fine, they process them normally. Each transfer
+	// wakes the new queue, which starts a worker for it.
 	transferredCount := 0
 	cancelledCount := 0
 	for {
@@ -4410,6 +4622,7 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 		case msg := <-oldPq.queue:
 			select {
 			case newPq.queue <- msg:
+				bifrost.wakeQueue(newPq)
 				transferredCount++
 			default:
 				// newPq is full — cancel this message and all remaining in oldPq.
@@ -5262,15 +5475,10 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 }
 
 // prepareProvider sets up a provider with its configuration, keys, and worker channels.
-// It initializes the request queue and starts worker goroutines for processing requests.
+// It initializes the request queue and configures its workers, which start on demand.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
-	// Create ProviderQueue with lifecycle management
-	pq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
-	}
+	pq := newProviderQueue(config)
 
 	bifrost.requestQueues.Store(providerKey, pq)
 
@@ -5302,12 +5510,21 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	schemas.RegisterKnownProvider(providerKey)
 
-	for range config.ConcurrencyAndBufferSize.Concurrency {
-		currentWaitGroup.Add(1)
-		go bifrost.requestWorker(provider, config, pq, currentWaitGroup)
-	}
+	bifrost.configureProviderWorkers(provider, config, pq, currentWaitGroup)
 
 	return nil
+}
+
+// newProviderQueue builds a provider's queue. It applies the config defaults
+// first, as the provider constructor would, because a queue is never unbuffered:
+// workers start only after a send, and a send on an unbuffered queue completes
+// only once a worker receives.
+func newProviderQueue(config *schemas.ProviderConfig) *ProviderQueue {
+	config.CheckAndSetDefaults()
+	return &ProviderQueue{
+		queue: make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
+		done:  make(chan struct{}),
+	}
 }
 
 // getProviderQueue returns the ProviderQueue for a given provider key.
@@ -6014,6 +6231,23 @@ func (bifrost *Bifrost) shouldContinueWithFallbacks(fallback schemas.Fallback, f
 
 	bifrost.logger.Debug("Fallback provider %s failed: %s", fallback.Provider, fallbackErr.GetErrorString())
 	return true
+}
+
+// stampAdaptations copies the attempt's adaptation set and its stripped features from ctx onto
+// resp's ExtraFields: the unary response, or one stream chunk. Both are complete before the
+// request is sent.
+func stampAdaptations(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) {
+	if resp == nil {
+		return
+	}
+	a, f := schemas.AdaptationsFromContext(ctx), schemas.AdaptedFeaturesFromContext(ctx)
+	if a == 0 && f == 0 {
+		return
+	}
+	if ef := resp.GetExtraFields(); ef != nil {
+		ef.Adaptations = a
+		ef.AdaptedFeatures = f
+	}
 }
 
 // populateLatencyExtraFields stamps upstream and overhead onto resp's ExtraFields,
@@ -6733,8 +6967,10 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
 		if bifrost.dropExcessRequests.Load() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
+			if bifrostErr := bifrost.sendOrDrop(ctx, pq, msg); bifrostErr != nil {
+				return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, bifrostErr)
+			}
+			break
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
@@ -6749,6 +6985,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
+	bifrost.wakeQueue(pq)
 
 	var result *schemas.BifrostResponse
 	var resp *schemas.BifrostResponse
@@ -6771,6 +7008,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		// Accumulator is complete once the provider returns; stamp before post-hooks
 		// so logging reads it off ExtraFields.
 		populateLatencyExtraFields(msg.Context, result)
+		stampAdaptations(msg.Context, result)
 		resp, bifrostErr := pipeline.RunPostLLMHooks(msg.Context, result, nil, pluginCount)
 		if bifrostErr != nil {
 			bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
@@ -6779,6 +7017,11 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		}
 		drainAndAttachPluginLogs(msg.Context)
 		if bifrostErr != nil {
+			// The errored post-hook dropped the response the worker produced; a streamed
+			// download body nobody will read anymore must be closed here or its connection leaks.
+			if result != nil && result.VideoDownloadStreamResponse != nil && result.VideoDownloadStreamResponse.Body != nil {
+				result.VideoDownloadStreamResponse.Body.Close()
+			}
 			bifrost.releaseChannelMessage(msg)
 			return nil, bifrostErr
 		}
@@ -7129,8 +7372,10 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
 		if bifrost.dropExcessRequests.Load() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
+			if bifrostErr := bifrost.sendOrDrop(ctx, pq, msg); bifrostErr != nil {
+				return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, bifrostErr)
+			}
+			break
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
@@ -7145,6 +7390,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
+	bifrost.wakeQueue(pq)
 
 	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		bifrost.releaseChannelMessage(msg)
@@ -7967,10 +8213,13 @@ func executeRequestWithRetries[T any](
 
 		logger.Debug("request %s for provider %s completed", requestType, providerKey)
 
-		// Check if successful or if we should retry
+		// Check if successful or if we should retry. An aborted request-body
+		// rewrite (providerUtils.ErrRequestBodyRewrite) is deterministic, so
+		// retrying the attempt would abort again; fallbacks still run.
 		if bifrostError == nil ||
 			bifrostError.IsBifrostError ||
-			(bifrostError.Error != nil && bifrostError.Error.Type != nil && *bifrostError.Error.Type == schemas.RequestCancelled) {
+			(bifrostError.Error != nil && bifrostError.Error.Type != nil && *bifrostError.Error.Type == schemas.RequestCancelled) ||
+			(bifrostError.Error != nil && errors.Is(bifrostError.Error.Error, providerUtils.ErrRequestBodyRewrite)) {
 			// A timeout or a cancellation ends the attempt here, before the classification
 			// below would stamp its record, so it is labelled now. Keyless providers keep no
 			// trail of their own, and the last record may be another provider's.
@@ -8033,6 +8282,16 @@ func executeRequestWithRetries[T any](
 			}
 			last.FailReason = &reason
 			ctx.SetValue(schemas.BifrostContextKeyAttemptTrail, trail)
+		}
+
+		// A large-payload passthrough request is never re-sent, whatever the failure class
+		// and whatever max_retries says: its body is a one-shot reader the first attempt has
+		// already drained, so a retry, a key rotation or a stripped replay would go out
+		// without a body and fail locally, and that local failure would replace the
+		// provider's real answer. The first attempt's error is the answer. The check sits
+		// before the encrypted-reasoning strip because that also re-sends.
+		if hasOneShotRequestBody(ctx, req) {
+			break
 		}
 
 		// Fail soft on a 400 when the request replays encrypted reasoning. The ciphertext
@@ -8455,37 +8714,12 @@ func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.Provi
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
 	defer waitGroup.Done()
 
+	w := pq.newWorker()
+	defer w.stop()
 	for {
-		var req *ChannelMessage
-		select {
-		case r := <-pq.queue:
-			req = r
-			bifrost.endQueueWaitSpan(req)
-			schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
-		case <-pq.done:
-			// Provider is shutting down. Drain any buffered requests and send
-			// back errors so callers are not left blocked on their response channel.
-			for {
-				select {
-				case r := <-pq.queue:
-					// Draining a still-open queue-wait span: close it before discarding.
-					bifrost.endQueueWaitSpan(r)
-					provKey, mod, _ := r.GetRequestFields()
-					bifrost.sendWorkerError(r, schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: "provider is shutting down",
-						},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               provKey,
-							OriginalModelRequested: mod,
-						},
-					})
-				default:
-					return
-				}
-			}
+		req := w.next(bifrost)
+		if req == nil {
+			return
 		}
 
 		// "worker-setup" overhead phase: the dequeue field re-read, per-attempt
@@ -8821,10 +9055,17 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// The request payloads a cancelled attempt's prompt is estimated from. Only
 				// these three pointers are kept: copying the whole BifrostRequest into the
 				// closure moved it to the heap on every streamed attempt.
-				attemptChat, attemptResponses, attemptText := req.ChatRequest, req.ResponsesRequest, req.TextCompletionRequest
-				// The Anthropic stream handlers mark usage provisional per attempt; a mark left
-				// by an earlier attempt must not mark this one's usage as provisional.
+				var attemptChat *schemas.BifrostChatRequest
+				var attemptResponses *schemas.BifrostResponsesRequest
+				var attemptText *schemas.BifrostTextCompletionRequest
+				if !bifrost.skipPromptUsageEstimation.Load() {
+					attemptChat, attemptResponses, attemptText = req.ChatRequest, req.ResponsesRequest, req.TextCompletionRequest
+				}
+				// The stream handlers register usage state per attempt; nothing an earlier attempt
+				// left behind may mark this one's usage provisional or be billed as this one's (an
+				// attempt that fails before registering its handle bills from the context).
 				req.Context.ClearValue(schemas.BifrostContextKeyStreamUsageProvisional)
+				req.Context.ClearValue(schemas.BifrostContextKeyStreamAccumulatedUsage)
 				pipeline := bifrost.getPluginPipeline()
 				// Mirrors the retry loop's startup check for this attempt.
 				var isPreamble func(*schemas.BifrostStreamChunk) bool
@@ -8833,6 +9074,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				startup := providerUtils.NewStreamStartupState(isPreamble, providerUtils.AttemptAbortFromContext(req.Context) != nil)
 				streamEnded.Store(false)
+				// The retry reader reuses the sizes this attempt's producer measures.
+				startup.Attach(req.Context)
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -8841,6 +9084,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if result != nil {
 						result.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
 						result.PopulateRoutingInfo(perAttemptRoutingInfo)
+						stampAdaptations(ctx, result)
 					}
 					if err != nil {
 						err.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
@@ -9512,10 +9756,7 @@ func normalizeResponsesToolSchemas(ctx *schemas.BifrostContext, provider schemas
 		return r
 	}
 	policy := toolSchemaPolicy(schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, r.Model)))
-	if policy.IsZero() {
-		return r
-	}
-	tools, changed := providerUtils.ApplyResponsesToolSchemaPolicy(r.Params.Tools, policy)
+	tools, changed := applyToolSchemas(ctx, r.Params.Tools, policy, providerUtils.ResponsesToolsHaveEmptyRootCombinator, providerUtils.ApplyResponsesToolSchemaPolicy)
 	if !changed {
 		return r
 	}
@@ -9533,10 +9774,7 @@ func normalizeChatToolSchemas(ctx *schemas.BifrostContext, provider schemas.Mode
 		return r
 	}
 	policy := toolSchemaPolicy(schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, r.Model)))
-	if policy.IsZero() {
-		return r
-	}
-	tools, changed := providerUtils.ApplyChatToolSchemaPolicy(r.Params.Tools, policy)
+	tools, changed := applyToolSchemas(ctx, r.Params.Tools, policy, providerUtils.ChatToolsHaveEmptyRootCombinator, providerUtils.ApplyChatToolSchemaPolicy)
 	if !changed {
 		return r
 	}
@@ -9545,6 +9783,32 @@ func normalizeChatToolSchemas(ctx *schemas.BifrostContext, provider schemas.Mode
 	cp := *r
 	cp.Params = &params
 	return &cp
+}
+
+// applyToolSchemas applies the model's tool-schema policy to tools, every provider's
+// chat and Responses attempt alike, before its converter builds the wire schema. When a
+// tool's root holds an empty anyOf/oneOf/allOf (JSON Schema requires them non-empty;
+// OpenAI answers one with a 400) the same walk drops it and AdaptationToolSchema is
+// recorded (BIT-2466): the scan guarantees the walk edits that tool. The drop and the bit
+// are skipped when the attempt sends the client's raw bytes, so the bit never reports an
+// edit that did not reach the wire. hasEmpty is a root-only, allocation-free scan.
+func applyToolSchemas[T any](ctx *schemas.BifrostContext, tools []T, policy providerUtils.ToolSchemaPolicy,
+	hasEmpty func([]T) bool, apply func([]T, providerUtils.ToolSchemaPolicy) ([]T, bool)) ([]T, bool) {
+	if hasEmpty(tools) && !sendsRawRequestBody(ctx) {
+		policy.DropEmptyRootCombinators = true
+		schemas.AddAdaptation(ctx, schemas.AdaptationToolSchema)
+	}
+	if policy.IsZero() {
+		return tools, false
+	}
+	return apply(tools, policy)
+}
+
+// sendsRawRequestBody reports whether the attempt's provider sends the client's own
+// bytes (raw-body or large-payload passthrough) instead of the typed request.
+func sendsRawRequestBody(ctx *schemas.BifrostContext) bool {
+	raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	return raw || providerUtils.IsLargePayloadPassthroughEnabled(ctx)
 }
 
 // moonshotSchemaFormats is the string `format` allowlist kimi-k3's tool validator
@@ -9724,7 +9988,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
-		responsesRequest := chatRequest.ToResponsesRequest()
+		responsesRequest := chatRequest.ToResponsesRequestForTarget(ctx)
 		if responsesRequest != nil {
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
@@ -9794,7 +10058,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
-		responsesRequest := chatRequest.ToResponsesRequest()
+		responsesRequest := chatRequest.ToResponsesRequestForTarget(ctx)
 		if responsesRequest != nil {
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
@@ -10116,6 +10380,20 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 			return nil, bifrostError
 		}
 		response.VideoDownloadResponse = videoDownloadResponse
+	case schemas.VideoDownloadStreamRequest:
+		// Optional capability: only providers that can hand the artifact back unbuffered
+		// implement it; the rest answer unsupported_operation like any unimplemented verb.
+		streamProvider, ok := provider.(schemas.VideoDownloadStreamProvider)
+		if !ok {
+			return nil, providerUtils.NewUnsupportedOperationError(schemas.VideoDownloadStreamRequest, provider.GetProviderKey())
+		}
+		videoDownloadStreamResponse, bifrostError := callAcrossKeys(req.Context, key, keys, func(k schemas.Key) (*schemas.BifrostVideoDownloadStreamResponse, *schemas.BifrostError) {
+			return streamProvider.VideoDownloadStream(req.Context, k, req.BifrostRequest.VideoDownloadStreamRequest)
+		})
+		if bifrostError != nil {
+			return nil, bifrostError
+		}
+		response.VideoDownloadStreamResponse = videoDownloadStreamResponse
 	case schemas.VideoListRequest:
 		videoListResponse, bifrostError := listVideosAcrossKeys(req.Context, provider, key, keys, req.BifrostRequest.VideoListRequest, bifrost.logger)
 		if bifrostError != nil {
@@ -11502,20 +11780,10 @@ func (bifrost *Bifrost) getChannelMessage(req schemas.BifrostRequest) *ChannelMe
 }
 
 // drainQueueWithErrors drains all buffered messages from pq and sends each a
-// "provider is shutting down" error. It must be called after all workers for
-// the queue have exited (i.e. after wg.Wait()) to cover the TOCTOU window:
-// a producer that passed isClosing() just before signalClosing fired can still
-// win the `case pq.queue <- msg` branch in tryRequest, landing a message in
-// the queue after the last worker's drain loop already exited via `default:`.
-// Without this sweep, those callers block forever on <-msg.Response / <-msg.Err.
-//
-// Residual TOCTOU window (known limitation): this sweep runs exactly once via
-// a non-blocking `select { default: }`. A producer that deposits a message
-// after the sweep's `default:` branch exits has no worker and no sweep to drain
-// it — the caller will block until its own context is cancelled. Fully closing
-// this window requires a sender-side reference count (so the last producer can
-// signal "queue is fully idle"), which is intentionally not implemented because
-// it would add per-send atomic overhead on the hot path.
+// "provider is shutting down" error. Workers run it when the queue closes, the
+// old-worker cleanup runs it after they exit, and a producer runs it when its
+// send landed on a closing queue (wake reports closing): that last call covers a
+// send that lands after both other sweeps, which no worker would ever take.
 func (bifrost *Bifrost) drainQueueWithErrors(pq *ProviderQueue) {
 	for {
 		select {
@@ -11621,6 +11889,7 @@ func resetBifrostRequest(req *schemas.BifrostRequest) {
 	req.VideoEditRequest = nil
 	req.VideoRetrieveRequest = nil
 	req.VideoDownloadRequest = nil
+	req.VideoDownloadStreamRequest = nil
 	req.VideoListRequest = nil
 	req.VideoRemixRequest = nil
 	req.VideoDeleteRequest = nil

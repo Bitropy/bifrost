@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"path"
@@ -149,7 +150,32 @@ type BifrostPassthroughRequest struct {
 	Form         *multipart.Form     // parsed multipart form (fields, file headers) behind BodySource; valid during the request
 	FormTypes    map[string][]string // Content-Type of each Form.Value part, by name and index; nil when unknown
 	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT)
+
+	BodyReader         io.Reader   // sent instead of Body as it is read, one attempt (see Bifrost.Passthrough)
+	BodySize           int64       // BodyReader's length; negative = unknown, sent chunked
+	StreamResponseBody bool        // return a 2xx body as BifrostPassthroughResponse.BodyStream
+	ClaudeRoute        ClaudeRoute // when set, Body goes to Model's Anthropic endpoint the provider builds; Path must be empty
+	ClaudeNativeVendor bool        // the entry is a native vendor's instance split off by endpoint, served as native on a ClaudeRoute (see ClaudeRoute)
 }
+
+// ClaudeRoute is the Anthropic endpoint a pass-through request is sent to, built by the provider for
+// the request's Model on a provider whose base is anthropic, vertex or azure. Empty keeps the
+// Path-driven pass-through. Bifrost.Passthrough and Bifrost.PassthroughStream refuse every
+// combination no provider serves before any provider code runs. RawQuery is forwarded on anthropic,
+// whose endpoint is the client's own, and dropped on vertex and azure, whose endpoints take none.
+//
+// Client anthropic-beta values: native anthropic forwards them unfiltered; vertex and azure keep the
+// ones they support; a custom provider built on anthropic sends none, since its upstream need not
+// accept any, unless the request marks it ClaudeNativeVendor (a native anthropic instance split off
+// by endpoint, which forwards them as native). ClaudeNativeVendor changes nothing on vertex, azure or
+// without a ClaudeRoute, where no entry withholds by being custom. Every value not sent is reported
+// in BifrostPassthroughResponse.DroppedBetas.
+type ClaudeRoute string
+
+const (
+	ClaudeRouteMessages    ClaudeRoute = "messages"     // Anthropic Messages, unary or stream by entry point
+	ClaudeRouteCountTokens ClaudeRoute = "count_tokens" // Anthropic count-tokens, unary only; azure has none (unsupported_operation)
+)
 
 // PassthroughBodySourceSender is implemented by providers whose Passthrough and
 // PassthroughStream send BifrostPassthroughRequest.BodySource as a stream. For any other provider
@@ -157,6 +183,25 @@ type BifrostPassthroughRequest struct {
 // working unchanged.
 type PassthroughBodySourceSender interface {
 	SendsPassthroughBodySource()
+}
+
+// AnthropicPath is the Anthropic API path the route names, as a client calls it; "" for any other
+// value.
+func (r ClaudeRoute) AnthropicPath() string {
+	switch r {
+	case ClaudeRouteMessages:
+		return "/v1/messages"
+	case ClaudeRouteCountTokens:
+		return "/v1/messages/count_tokens"
+	}
+	return ""
+}
+
+// StreamedPassthroughProvider is implemented by a provider whose Passthrough sends a BodyReader as it
+// is read (requestBody) and returns a 2xx body as BodyStream (responseBody). Bifrost.Passthrough
+// refuses either field on a provider that does not declare it.
+type StreamedPassthroughProvider interface {
+	StreamedPassthroughSupport() (requestBody, responseBody bool)
 }
 
 // BifrostPassthroughUsage carries usage data extracted by the provider at stream
@@ -209,6 +254,9 @@ type BifrostPassthroughResponse struct {
 	PassthroughUsage *BifrostPassthroughUsage // usage extracted by the provider for billing — set on the unary response (non-streaming) or the final streaming chunk; nil when no billable usage could be extracted
 	ServedModel      string                   // model or agent the upstream reports running, for requests that named none (an Interactions poll)
 	ProviderJob      *BifrostPassthroughJob   // provider-side run the response reports on; its usage is billed at settlement, not on this request
+
+	BodyStream   io.ReadCloser // 2xx body of a StreamResponseBody request; the caller must Close it
+	DroppedBetas []string      // client or configured anthropic-beta values of a ClaudeRoute request that were not sent; nil when none; on every stream chunk
 }
 
 // BifrostPassthroughJob is a run the provider keeps and reports on every read, such as a Gemini
