@@ -7,11 +7,11 @@
   </Warning>
 - feat: provider request IDs (request-id, x-request-id, apim-request-id and similar) are captured per attempt for logs
 - feat: BifrostContextKeySafeguardsSent marks attempts whose upstream body carried safeguards, cleared between fallback attempts
-- feat: Azure CountTokens for Claude (anthropic count_tokens) and OpenAI (responses/input_tokens) deployments
+- chore: Azure CountTokens stays unsupported_operation on every deployment in this fork (upstream's Claude and OpenAI count tokens are not served)
   <Warning>
   `openai.HandleOpenAICountTokensRequest` now takes an auth header map instead of a `schemas.Key`. Pass `openai.BearerAuthHeader(key)`.
   </Warning>
-- feat: Vertex keys accept use_native_structured_output to send Claude response_format and text.format as native output_config.format instead of a synthetic tool
+- feat: Vertex keys accept use_native_structured_output to send Claude response_format and text.format as native output_config.format instead of a synthetic tool, except beside a document with citations enabled
 - feat: Responses API accepts the flat input_audio shape, the video_read tool with input_video_reference, and persistent reasoning with the clock tool, gated by datasheet flags (supports_video_read, supports_persistent_reasoning) and dropped with an extra_fields entry elsewhere; non-streaming OpenAI Responses now copy dropped tools and params into extra_fields
 - feat: Vertex routes Meta Muse models through the meta publisher Responses API and strips a meta/ prefix from the outgoing model
 - feat: openai_config.disable_store is honored by Bedrock, Bedrock Mantle and Vertex on OpenAI-compatible chat and Responses paths

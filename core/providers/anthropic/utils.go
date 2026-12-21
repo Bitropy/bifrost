@@ -176,7 +176,7 @@ func thinkingActive(ctx *schemas.BifrostContext, maxTokens *int, effort *string,
 // routeStructuredOutput picks the route for a JSON schema. unforceable: the stand-in could not be
 // pinned with tool_choice. citations: an input document has citations enabled, which Anthropic
 // rejects beside output_config.format. optedIn: the key opts a synthetic-output host into the
-// native format (useNativeStructuredOutput) except beside citations, where it keeps the stand-in.
+// native format (useNativeStructuredOutput).
 //
 // Vertex validates output_config.format on Claude 4.5+, but its org policy denies it by default,
 // so it is sent only where the stand-in cannot be forced: unforced, the model may answer in prose,
@@ -188,11 +188,11 @@ func routeStructuredOutput(provider schemas.ModelProvider, caps schemas.ModelCap
 		}
 		return structuredOutputNative
 	}
-	if optedIn && !citations {
-		return structuredOutputNative
+	if citations { // Anthropic rejects output_config.format beside citations; the opt-in does not change that
+		return structuredOutputStandIn
 	}
-	if provider == schemas.Vertex && unforceable && !citations &&
-		caps.SupportsNativeStructuredOutput(IsClaude45Plus(caps.Model())) {
+	if optedIn || (provider == schemas.Vertex && unforceable &&
+		caps.SupportsNativeStructuredOutput(IsClaude45Plus(caps.Model()))) {
 		return structuredOutputNative
 	}
 	return structuredOutputStandIn
