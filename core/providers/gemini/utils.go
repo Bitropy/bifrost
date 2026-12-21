@@ -1673,12 +1673,10 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
 	}
-	if params.Seed != nil {
-		seed, err := toGeminiSeed(*params.Seed)
-		if err != nil {
-			return config, err
-		}
-		config.Seed = seed
+	// Gemini's seed is an int32; on chat one outside that range is left out rather
+	// than wrapped into a different seed.
+	if params.Seed != nil && *params.Seed >= math.MinInt32 && *params.Seed <= math.MaxInt32 {
+		config.Seed = schemas.Ptr(int32(*params.Seed))
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)
@@ -1698,11 +1696,6 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	if params.FrequencyPenalty != nil {
 		penalty := float64(*params.FrequencyPenalty)
 		config.FrequencyPenalty = &penalty
-	}
-	// Gemini's seed is an int32; one outside that range is left out rather
-	// than wrapped into a different seed.
-	if params.Seed != nil && *params.Seed >= math.MinInt32 && *params.Seed <= math.MaxInt32 {
-		config.Seed = schemas.Ptr(int32(*params.Seed))
 	}
 	// Only set ThinkingConfig if the model actually supports thinking
 	caps := schemas.ResolveModelCaps(provider, model)
@@ -1832,26 +1825,15 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 }
 
 // marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
-// dropping an explicit empty root required and bounding recursive maps that Gemini and
-// Vertex both reject.
+// bounding recursive maps that Gemini and Vertex both reject. An explicit empty root
+// required is carried as sent.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
 	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
-	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+	raw, err := providerUtils.MarshalSorted(params)
 	if err != nil || !bound {
 		return raw, err
 	}
 	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
-}
-
-// withoutEmptyRootRequired returns params without an explicit empty root required, copying
-// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
-func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
-	if params == nil || params.Required == nil || len(params.Required) > 0 {
-		return params
-	}
-	cp := *params
-	cp.Required = nil
-	return &cp
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.

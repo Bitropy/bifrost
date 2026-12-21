@@ -663,12 +663,11 @@ func TestToGeminiChatCompletionRequest_OmitsSeedWhenUnset(t *testing.T) {
 	assert.Nil(t, geminiReq.GenerationConfig.Seed)
 }
 
-func TestToGeminiChatCompletionRequest_RejectsSeedOutsideInt32(t *testing.T) {
+func TestToGeminiChatCompletionRequest_OmitsSeedOutsideInt32(t *testing.T) {
 	for _, seed := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
-		_, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(seed)))
-		require.Error(t, err, "seed %d", seed)
-		assert.Contains(t, err.Error(), "seed must be between")
-		assert.True(t, providerUtils.IsInvalidRequestError(err), "seed %d must be a caller error, not an internal one", seed)
+		geminiReq, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(seed)))
+		require.NoError(t, err, "seed %d", seed)
+		assert.Nil(t, geminiReq.GenerationConfig.Seed, "seed %d", seed)
 	}
 }
 

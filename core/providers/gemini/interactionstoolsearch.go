@@ -123,7 +123,7 @@ func toGeminiInteractionsToolSearchTool(tool schemas.ResponsesTool) GeminiIntera
 		Description: clientToolSearchDescription(&tool),
 	}
 	if tool.ResponsesToolToolSearch != nil {
-		native.Parameters = withoutEmptyRootRequired(tool.ResponsesToolToolSearch.Parameters)
+		native.Parameters = tool.ResponsesToolToolSearch.Parameters
 	}
 	return native
 }

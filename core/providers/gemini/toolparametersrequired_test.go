@@ -8,10 +8,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestGeminiToolParametersOmitEmptyRequired checks that every Gemini tool converter leaves an
-// explicit empty root required out of the tool schema it sends, keeps a non-empty one, and
-// does not modify the caller's schema.
-func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
+// TestGeminiToolParametersCarryRequired checks that every Gemini tool converter carries an
+// explicit empty root required and a non-empty one as sent, omits an absent one, and does not
+// modify the caller's schema.
+func TestGeminiToolParametersCarryRequired(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -19,7 +19,7 @@ func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 		schema       string
 		wantRequired []any
 	}{
-		{"explicit empty", `{"type":"object","properties":{},"required":[]}`, nil},
+		{"explicit empty", `{"type":"object","properties":{},"required":[]}`, []any{}},
 		{"absent", `{"type":"object","properties":{}}`, nil},
 		{"non-empty", `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`, []any{"city"}},
 	} {
