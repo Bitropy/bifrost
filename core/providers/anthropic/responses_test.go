@@ -5085,6 +5085,8 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 		return reflect.ValueOf(new(variant))
 	case reflect.TypeOf((*schemas.ReasoningBlockBinding)(nil)):
 		return reflect.ValueOf(&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(fmt.Sprintf("binding-%d", variant))})
+	case reflect.TypeOf((*schemas.ResponsesReasoningExperimental)(nil)):
+		return reflect.ValueOf(&schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: new(fmt.Sprintf("%dh", variant))}})
 	}
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}

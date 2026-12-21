@@ -938,6 +938,12 @@ func copyResponsesReasoning(in *schemas.ResponsesParametersReasoning) *schemas.R
 		out.MaxTokens = schemas.Ptr(*in.MaxTokens)
 	}
 	out.BlockBinding = neutralThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in.BlockBinding))
+	if in.Experimental != nil {
+		out.Experimental = &schemas.ResponsesReasoningExperimental{}
+		if p := in.Experimental.Persistent; p != nil {
+			out.Experimental.Persistent = &schemas.ResponsesReasoningPersistent{Deadline: copyStr(p.Deadline)}
+		}
+	}
 	return &out
 }
 
@@ -966,7 +972,18 @@ func neutralReasoningUnchanged(recorded, current *schemas.ResponsesParametersRea
 		eqPtr(recorded.Type, current.Type) &&
 		eqPtr(recorded.MaxTokens, current.MaxTokens) &&
 		(recorded.BlockBinding == nil) == (current.BlockBinding == nil) &&
-		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior))
+		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior)) &&
+		eqReasoningExperimental(recorded.Experimental, current.Experimental)
+}
+
+func eqReasoningExperimental(a, b *schemas.ResponsesReasoningExperimental) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Persistent == nil || b.Persistent == nil {
+		return a.Persistent == nil && b.Persistent == nil
+	}
+	return eqPtr(a.Persistent.Deadline, b.Persistent.Deadline)
 }
 
 // eqPtr compares two optional values: equal when both are absent, or both are
