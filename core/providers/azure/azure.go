@@ -2824,9 +2824,8 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	return batchResultsResp, nil
 }
 
-// CountTokens is not supported by the Azure provider. Claude count_tokens stays off until it
-// resolves the endpoint on a key-less call too: resolveAzureEndpoint reads the key only, so a
-// SkipKeySelection call failed status-less.
+// CountTokens is not supported by the Azure provider. The fork keeps the pre-v1.21.0 surface
+// and does not serve upstream's Claude-only route (maximhq/bifrost#11556).
 func (provider *AzureProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 }
