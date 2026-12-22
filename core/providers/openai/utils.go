@@ -78,6 +78,17 @@ func IsOpenAIReasoningModel(model string) bool {
 	return strings.Contains(modelLower, "gpt-5") || strings.Contains(modelLower, "gpt-6")
 }
 
+// isOpenAIServedReasoningModel is IsOpenAIReasoningModel without the open-weight names it
+// also matches: gpt-oss, and community models with an o-series token inside their name
+// (marco-o1, llama-3.1-o1-distill).
+func isOpenAIServedReasoningModel(model string) bool {
+	m := bareModelLower(model)
+	if strings.Contains(m, "gpt-5") || strings.Contains(m, "gpt-6") {
+		return true
+	}
+	return len(m) > 1 && m[0] == 'o' && IsOpenAIReasoningModel(m)
+}
+
 // defaultCanDisableReasoning: reasoning.effort "none" exists from GPT-5.1 on.
 // GPT-6 Sol and Luna support it, while GPT-6 Astra and unknown GPT-6 variants
 // conservatively remain always-reasoning.

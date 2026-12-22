@@ -790,6 +790,88 @@ func TestToOpenAIChatRequest_StripsUnsupportedSamplingParams(t *testing.T) {
 	}
 }
 
+// TestToOpenAIChatRequest_SamplingOnEveryHost covers the hosts outside the OpenAI/Azure
+// arm: a false supports_sampling_params strips temperature and top_p on all of them, and
+// the OpenAI name rules follow the base provider, not the provider's own key.
+func TestToOpenAIChatRequest_SamplingOnEveryHost(t *testing.T) {
+	const factModel = "model-without-sampling"
+	installCapabilityRecord(t, factModel, &schemas.ModelCapabilities{SupportsSamplingParams: new(false)})
+
+	build := func(provider, customBase schemas.ModelProvider, model, effort string) (*OpenAIChatRequest, schemas.Adaptation) {
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		if customBase != "" {
+			ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, customBase)
+		}
+		params := &schemas.ChatParameters{
+			Temperature: new(0.7), TopP: new(0.9), LogProbs: new(true), TopLogProbs: new(3),
+		}
+		if effort != "" {
+			params.Reasoning = &schemas.ChatReasoning{Effort: &effort}
+		}
+		out := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: provider, Model: model, Params: params,
+			Input: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: new("hello")},
+			}},
+		})
+		require.NotNil(t, out)
+		require.NotNil(t, params.Temperature, "caller's params must not be mutated")
+		return out, schemas.AdaptationsFromContext(ctx) & schemas.AdaptationSampling
+	}
+
+	type host struct{ provider, customBase schemas.ModelProvider }
+	hosts := []host{
+		{"foundry", schemas.OpenAI}, {"foundry", schemas.Azure}, {"my-groq", schemas.Groq},
+		{"my-deepseek", schemas.DeepSeek}, {"my-vllm", schemas.VLLM},
+	}
+	for _, p := range []schemas.ModelProvider{
+		schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock, schemas.DeepSeek, schemas.Groq,
+		schemas.Cerebras, schemas.VLLM, schemas.XAI, schemas.Gemini, schemas.Mistral, schemas.MiniMax,
+		schemas.BytePlus, schemas.Baseten, schemas.OpencodeGo, schemas.OpencodeZen, schemas.Databricks,
+		schemas.Ollama, schemas.Vertex, schemas.Fireworks, schemas.OpenRouter,
+	} {
+		hosts = append(hosts, host{provider: p})
+	}
+	for _, h := range hosts {
+		t.Run(string(h.provider)+"/"+string(h.customBase), func(t *testing.T) {
+			out, adapted := build(h.provider, h.customBase, factModel, "")
+			assert.Nil(t, out.Temperature)
+			assert.Nil(t, out.TopP)
+			assert.NotZero(t, adapted)
+			plain, plainAdapted := build(h.provider, h.customBase, "llama-3.3-70b", "")
+			assert.NotNil(t, plain.Temperature, "no fact, no OpenAI name")
+			assert.Zero(t, plainAdapted)
+			assert.Equal(t, plain.LogProbs, out.LogProbs, "the fact does not cover logprobs")
+			assert.Equal(t, plain.TopLogProbs, out.TopLogProbs, "the fact does not cover top_logprobs")
+		})
+	}
+
+	for _, tt := range []struct {
+		name                 string
+		provider, customBase schemas.ModelProvider
+		model, effort        string
+		stripped             bool
+	}{
+		{name: "custom openai base", provider: "foundry", customBase: schemas.OpenAI, model: "gpt-6.1-sol", stripped: true},
+		{name: "custom azure base", provider: "foundry", customBase: schemas.Azure, model: "gpt-6-luna", stripped: true},
+		{name: "custom openai base keeps at none", provider: "foundry", customBase: schemas.OpenAI, model: "gpt-5.6", effort: "none"},
+		{name: "custom openai base serving gpt-oss", provider: "foundry", customBase: schemas.OpenAI, model: "gpt-oss-120b"},
+		{name: "custom openai base o-series", provider: "foundry", customBase: schemas.OpenAI, model: "o3-mini", stripped: true},
+		{name: "custom openai base serving a model named after o1", provider: "foundry", customBase: schemas.OpenAI, model: "marco-o1"},
+		{name: "native mistral", provider: schemas.Mistral, model: "gpt-6.1-sol"},
+		{name: "custom groq base", provider: "my-groq", customBase: schemas.Groq, model: "gpt-6.1-sol"},
+	} {
+		t.Run("name rules/"+tt.name, func(t *testing.T) {
+			out, adapted := build(tt.provider, tt.customBase, tt.model, tt.effort)
+			assert.Equal(t, tt.stripped, out.Temperature == nil)
+			assert.Equal(t, tt.stripped, out.TopP == nil)
+			assert.Equal(t, tt.stripped, adapted != 0)
+		})
+	}
+}
+
 // TestToOpenAIChatRequest_MantleStripsSamplingParamsByEffort pins that Bedrock Mantle
 // applies OpenAI's effort-dependent sampling rules to OpenAI's own models, and leaves
 // gpt-oss alone.

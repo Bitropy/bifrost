@@ -1528,7 +1528,7 @@ func samplingStrip(caps schemas.ModelCaps, model, effort string) SamplingStrip {
 // Responses strips top_p on every host. The name rule for the other three holds
 // only on OpenAI hosts (third-party gpt-oss hosts accept them); a false
 // supports_sampling_params is a fact about the model, so it holds on every
-// Responses host. The chat builder applies sampling rules on OpenAI hosts only.
+// Responses host.
 func ResponsesSamplingStrip(caps schemas.ModelCaps, base schemas.ModelProvider, capModel, effort string) SamplingStrip {
 	s := samplingStrip(caps, capModel, effort)
 	if base == schemas.OpenAI || base == schemas.Azure || ((base == schemas.BedrockMantle || base == schemas.Bedrock || base == schemas.Vertex) && !isGPTOSS(capModel)) {
@@ -1561,8 +1561,8 @@ func stripResponsesSampling(p *schemas.ResponsesParameters, s SamplingStrip) boo
 }
 
 // samplingFactRejects reports whether a false supports_sampling_params rejects
-// field: temperature and top_p, at any effort, unless the row names the field in
-// unsupported_fields, which outranks it either way.
+// field: temperature and top_p, at any effort. An unsupported_fields entry naming
+// the field outranks it either way.
 func samplingFactRejects(caps schemas.ModelCaps, field string) bool {
 	if field != schemas.FieldTemperature && field != schemas.FieldTopP {
 		return false
@@ -1571,8 +1571,8 @@ func samplingFactRejects(caps schemas.ModelCaps, field string) bool {
 		return false
 	}
 	if rec := caps.Record(); rec != nil {
-		if _, explicit := rec.UnsupportedFields[field]; explicit {
-			return false
+		if unsupported, explicit := rec.UnsupportedFields[field]; explicit {
+			return unsupported
 		}
 	}
 	return true

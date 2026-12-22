@@ -186,6 +186,8 @@ func toOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.ChatParameters.PromptCacheOptions = nil
 	}
 
+	openaiReq.stripSamplingOnOtherHosts(ctx, caps, familyProvider, baseProvider)
+
 	switch familyProvider {
 	case schemas.OpenAI, schemas.Azure:
 		openaiReq.normalizeReasoningEffort(caps)
@@ -410,7 +412,31 @@ func (req *OpenAIChatRequest) stripUnsupportedSamplingParams(ctx *schemas.Bifros
 	if req.ChatParameters.Reasoning != nil && req.ChatParameters.Reasoning.Effort != nil {
 		effort = *req.ChatParameters.Reasoning.Effort
 	}
-	s := samplingStrip(caps, caps.Model(), effort)
+	req.stripSampling(ctx, samplingStrip(caps, caps.Model(), effort))
+}
+
+// stripSamplingOnOtherHosts applies the sampling rules to a request that will not
+// reach the OpenAI/Azure arm. A false supports_sampling_params is a fact about the
+// model, so it holds on every host. The name rules hold where the base is OpenAI or
+// Azure, which is how a custom provider in front of one of them gets them, and only
+// for the names those two serve: such a base also fronts self-hosted models.
+func (req *OpenAIChatRequest) stripSamplingOnOtherHosts(ctx *schemas.BifrostContext, caps schemas.ModelCaps, family, base schemas.ModelProvider) {
+	if family == schemas.OpenAI || family == schemas.Azure {
+		return
+	}
+	if (base == schemas.OpenAI || base == schemas.Azure) && isOpenAIServedReasoningModel(caps.Model()) {
+		req.stripUnsupportedSamplingParams(ctx, caps)
+		return
+	}
+	req.stripSampling(ctx, SamplingStrip{
+		TopP:        samplingFactRejects(caps, schemas.FieldTopP),
+		Temperature: samplingFactRejects(caps, schemas.FieldTemperature),
+	})
+}
+
+// stripSampling drops the fields s names, recording AdaptationSampling when the
+// request set one.
+func (req *OpenAIChatRequest) stripSampling(ctx *schemas.BifrostContext, s SamplingStrip) {
 	p := &req.ChatParameters
 	stripped := false
 	if s.TopP && p.TopP != nil {
