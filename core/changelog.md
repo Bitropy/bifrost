@@ -1,3 +1,6 @@
+- fix: a false supports_sampling_params strips temperature and top_p on every OpenAI-format chat host, and the OpenAI sampling name rules apply to a custom provider whose base is OpenAI or Azure (names of self-hosted models excepted)
+- fix: Claude Opus 5.6 and Sonnet 5.6 name rules: reasoning effort "none" omits thinking instead of sending "disabled"; forced tool_choice is dropped on Sonnet 5.5+, Fable 5.2 and Mythos 5.2 too; computer tools convert to the toolset where the dated tool is rejected; thinking "between_tools" stays on Sonnet 5.5 only
+- fix: Gemini chat completions send `{}` as the arguments of a function call without `args`, unary and streamed
 - feat: per-provider on_client_disconnect policy (unary and stream: cancel, complete, complete_if_billed) lets the upstream call finish and record real usage after the client disconnects
 - feat: OpenAI providers on us.api.openai.com or eu.api.openai.com report their processing region, and cost applies regional_processing_uplift_multiplier_us / _eu; the region rides RoutingInfo per attempt and never appears in a response
 - feat: deferred service tier (BifrostServiceTierDeferred) priced at deferred input, output and cache-read rates for Vertex Interactions; Gemini Interactions forwards and returns the deferred tier on the Responses API

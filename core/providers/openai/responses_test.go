@@ -6956,8 +6956,6 @@ func TestSamplingStrip_EveryBuilder(t *testing.T) {
 		record   *schemas.ModelCapabilities
 		unset    bool // the request carries no sampling field
 		stripped bool
-		// responsesOnly: the chat builder applies no sampling rule on this host.
-		responsesOnly bool
 	}{
 		{name: "reasoning model, omitted effort", provider: schemas.OpenAI, model: "gpt-5-mini", stripped: true},
 		{name: "reasoning model on azure", provider: schemas.Azure, model: "gpt-5-mini", effort: "high", stripped: true},
@@ -6967,11 +6965,15 @@ func TestSamplingStrip_EveryBuilder(t *testing.T) {
 		{name: "supports_sampling false at effort none", provider: schemas.OpenAI, model: "gpt-5.4", effort: "none", record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true},
 		{
 			name: "supports_sampling false on a third-party host", provider: schemas.OpenRouter, model: "house-model",
-			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true, responsesOnly: true,
+			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no}, stripped: true,
 		},
 		{
 			name: "explicit unsupported_fields false outranks the fact", provider: schemas.OpenAI, model: "house-model",
 			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no, UnsupportedFields: map[string]bool{schemas.FieldTemperature: false, schemas.FieldTopP: false}},
+		},
+		{
+			name: "explicit unsupported_fields true agrees with the fact", provider: schemas.OpenRouter, model: "house-model",
+			record: &schemas.ModelCapabilities{SupportsSamplingParams: &no, UnsupportedFields: map[string]bool{schemas.FieldTemperature: true, schemas.FieldTopP: true}}, stripped: true,
 		},
 		{name: "nothing to strip records nothing", provider: schemas.OpenAI, model: "gpt-5-mini", unset: true},
 	}
@@ -6997,9 +6999,8 @@ func TestSamplingStrip_EveryBuilder(t *testing.T) {
 				Params: &schemas.ChatParameters{Temperature: temp, TopP: topP, Reasoning: chatReasoning(effort)},
 			})
 			require.NotNil(t, chat)
-			chatStripped := row.stripped && !row.responsesOnly
-			assert.Equal(t, chatStripped || row.unset, chat.Temperature == nil && chat.TopP == nil, "chat wire")
-			assert.Equal(t, chatStripped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "chat bit")
+			assert.Equal(t, row.stripped || row.unset, chat.Temperature == nil && chat.TopP == nil, "chat wire")
+			assert.Equal(t, row.stripped, schemas.AdaptationsFromContext(ctx).Has(schemas.AdaptationSampling), "chat bit")
 
 			ctx = samplingCtx(t)
 			resp := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
