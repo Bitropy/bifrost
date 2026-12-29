@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -136,6 +137,57 @@ func TestPassthroughPolicyRefusesBeforeUpstream(t *testing.T) {
 	}
 	if got := takeHits(); len(got) != 1 || got[0] != "DELETE /v1/files/f1" {
 		t.Fatalf("upstream hits %v, want the unrestricted route once", got)
+	}
+}
+
+// A call with the caller's own credential is refused by the config its worker reads, on every route shape the
+// route policy exempts too; the provider's own calls are forwarded.
+func TestCallerCredentialRefusedBeforeUpstream(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Anthropic, 2, 16, upstream.URL)
+	account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{scenarioKey("anthropic", 1)})
+	account.mu.Lock()
+	account.configs[schemas.Anthropic].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.Anthropic].RefuseCallerCredential = true
+	account.mu.Unlock()
+	client := scenarioClient(t, account, nil, nil)
+
+	for name, req := range map[string]schemas.BifrostPassthroughRequest{
+		"path":         {Method: http.MethodPost, Path: "/v1/messages"},
+		"upstream url": {Method: http.MethodPost, Path: "/v1/messages", UpstreamURL: upstream.URL},
+		"claude route": {Method: http.MethodPost, Model: "claude-sonnet-4-5", ClaudeRoute: schemas.ClaudeRouteMessages},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req.Body, req.SafeHeaders = []byte(`{}`), map[string]string{}
+			own := req
+			req.CallerCredential = true
+			hits.Store(0)
+			_, err := client.Passthrough(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.Anthropic, &req)
+			stream := req
+			_, streamErr := client.PassthroughStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.Anthropic, &stream)
+			for _, err := range []*schemas.BifrostError{err, streamErr} {
+				if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusServiceUnavailable || err.Error.Code == nil || *err.Error.Code != "caller_credential_refused" {
+					t.Fatalf("got %+v, want 503 caller_credential_refused", err)
+				}
+			}
+			if got := hits.Load(); got != 0 {
+				t.Fatalf("the refused call reached the upstream %d times", got)
+			}
+			if _, err := client.Passthrough(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.Anthropic, &own); err != nil {
+				t.Fatalf("the provider's own call was refused: %s", err.GetErrorString())
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("upstream hits %d, want 1", got)
+			}
+		})
 	}
 }
 

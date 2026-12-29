@@ -54,3 +54,22 @@ func newPassthroughRouteNotAllowedError(provider schemas.ModelProvider, requestT
 		},
 	}
 }
+
+// newCallerCredentialRefusedError is retryable: the caller checks the provider's config before it sends, so a call
+// refused here waited in the queue while that config changed.
+func newCallerCredentialRefusedError(provider schemas.ModelProvider, requestType schemas.RequestType, req *schemas.BifrostPassthroughRequest) schemas.BifrostError {
+	return schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     new(http.StatusServiceUnavailable),
+		Error: &schemas.ErrorField{
+			Message: fmt.Sprintf("provider %s no longer accepts the caller's own credential; send the request again", provider),
+			Code:    new("caller_credential_refused"),
+		},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			Provider:               provider,
+			RequestType:            requestType,
+			OriginalModelRequested: req.Model,
+			ResolvedModelUsed:      req.Model,
+		},
+	}
+}
