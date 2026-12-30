@@ -674,6 +674,7 @@ type ProviderConfig struct {
 	InjectedTools           []InjectedTool          `json:"injected_tools,omitempty"`
 	Passthrough             *PassthroughPolicy      `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward; nil forwards every route
 	OnClientDisconnect      *ClientDisconnectPolicy `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects; nil cancels
+	CallerCredentialScope   string                  `json:"-"`                              // Opaque: which callers' own credentials this config may receive, see BifrostContextKeyCallerCredentialScope; set by an embedding Account, not by the config store
 }
 
 // PromptCacheConfig opts a provider into synthesizing prompt-cache breakpoints for

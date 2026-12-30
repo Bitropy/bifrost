@@ -955,6 +955,7 @@ func TestClearContextForInternalRequestShedsAnthropicNativeSurfaceOnFreshChild(t
 func TestClearContextForInternalRequestShedsEveryKeyOnFreshChild(t *testing.T) {
 	sensitive := map[schemas.BifrostContextKey]any{
 		schemas.BifrostContextKeyDirectKey:             "caller-direct-key",
+		schemas.BifrostContextKeyCallerCredentialScope: "caller-scope",
 		schemas.BifrostContextKeyAPIKeyID:              "caller-api-key-id",
 		schemas.BifrostContextKeyAPIKeyName:            "caller-api-key-name",
 		schemas.BifrostContextKeyRoutingPinnedAPIKeyID: "caller-pinned-key",

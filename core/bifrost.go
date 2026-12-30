@@ -8764,6 +8764,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
 			continue
 		}
+		// Here and not at enqueue: a queued call moves to the provider's new config, which may be another vendor's or
+		// have an address the caller's credential must not reach.
+		if scope, _ := req.Context.Value(schemas.BifrostContextKeyCallerCredentialScope).(string); scope != "" && scope != config.CallerCredentialScope {
+			_, model, _ := req.BifrostRequest.GetRequestFields()
+			bifrost.sendWorkerError(req, newCallerCredentialRefusedError(provider.GetProviderKey(), req.RequestType, model))
+			continue
+		}
 
 		var keys []schemas.Key
 		// keyProvider is passed to executeRequestWithRetries to manage key selection and rotation.

@@ -54,3 +54,35 @@ func newPassthroughRouteNotAllowedError(provider schemas.ModelProvider, requestT
 		},
 	}
 }
+
+// callerCredentialRefused is the refusal's Go cause. It answers Undialled, so an embedder can tell the refusal from a
+// provider's own 503, which carries no cause of this kind.
+type callerCredentialRefused struct{ provider schemas.ModelProvider }
+
+func (e callerCredentialRefused) Error() string {
+	return fmt.Sprintf("provider %s changed while the call waited, so the caller's own credential was not sent; send the request again", e.provider)
+}
+
+// Undialled reports that no provider was contacted.
+func (callerCredentialRefused) Undialled() bool { return true }
+
+// newCallerCredentialRefusedError is retryable: the caller reads the scope from the provider's config before it sends,
+// so a call refused here waited while that config changed.
+func newCallerCredentialRefusedError(provider schemas.ModelProvider, requestType schemas.RequestType, model string) schemas.BifrostError {
+	cause := callerCredentialRefused{provider}
+	return schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     new(http.StatusServiceUnavailable),
+		Error: &schemas.ErrorField{
+			Message: cause.Error(),
+			Error:   cause,
+			Code:    new("caller_credential_refused"),
+		},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			Provider:               provider,
+			RequestType:            requestType,
+			OriginalModelRequested: model,
+			ResolvedModelUsed:      model,
+		},
+	}
+}
