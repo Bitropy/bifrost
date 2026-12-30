@@ -155,7 +155,6 @@ type BifrostPassthroughRequest struct {
 	BodySize           int64       // BodyReader's length; negative = unknown, sent chunked
 	StreamResponseBody bool        // return a 2xx body as BifrostPassthroughResponse.BodyStream
 	ClaudeRoute        ClaudeRoute // when set, Body goes to Model's Anthropic endpoint the provider builds; Path must be empty
-	CallerCredential   bool        // SafeHeaders carry the caller's own credential, not the provider's: refused where ProviderConfig.RefuseCallerCredential is set
 	ClaudeNativeVendor bool        // the entry is a native vendor's instance split off by endpoint, served as native on a ClaudeRoute (see ClaudeRoute)
 }
 
