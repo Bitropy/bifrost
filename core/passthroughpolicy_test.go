@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -179,6 +180,12 @@ func TestCallerCredentialRefusedBeforeUpstream(t *testing.T) {
 			for _, err := range []*schemas.BifrostError{err, streamErr} {
 				if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusServiceUnavailable || err.Error.Code == nil || *err.Error.Code != "caller_credential_refused" {
 					t.Fatalf("got %+v, want 503 caller_credential_refused", err)
+				}
+				if u, ok := errors.AsType[interface {
+					error
+					Undialled() bool
+				}](err.Error.Error); !ok || !u.Undialled() {
+					t.Fatalf("cause %v does not say that no provider was contacted", err.Error.Error)
 				}
 			}
 			if got := hits.Load(); got != 0 {
